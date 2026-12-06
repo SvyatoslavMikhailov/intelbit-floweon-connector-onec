@@ -2,43 +2,53 @@
 
 Коннектор 1С (УТ 11.5, КА 2.5, ERP 2.5) для **Интелбит.Фловеон** — открытой интеграционной шины данных для торговых компаний.
 
-## Что умеет (v0.0.1 — скелет)
+## Как устроен
 
-- Typed Pydantic-модели 1С-сущностей: Номенклатура, Заказ покупателя, Контрагент, Склад
-- Skeleton `OneCConnector` по контракту ADR-006 (Plugin API)
-- Заглушки EnterpriseData / HTTPСервисы / ODATA / Webhooks — реализация в фазе 3 MVP
+Коннектор работает с 1С через **интеграционный API** общего расширения `intelbit_1C` Контракт —
+[`contracts/integration/openapi.yaml`](contracts/integration/openapi.yaml), копия из репозитория расширения
+([SOURCE.md](contracts/integration/SOURCE.md)). OData, EnterpriseData и прежний HTTP-сервис `/api/orders/` с 0.3.0 не используются.
 
-## Что будет в v0.1.0 (MVP Фловеона)
+- **Доступ.** Коннектор сам подписывает JWT (RS256, `typ=at+jwt`, скоп `integration.sync`); 1С проверяет его по JWKS,
+  который публикует среда Фловеона (`OneCConnector.jwks()`). Клиентский сертификат mTLS — по конфигу.
+- **Чтение.** Организации, склады, виды цен; контрагенты, номенклатура, цены, остатки — полная выгрузка по курсору
+  (`iter_*`) для первичной загрузки и сверки.
+- **Запись.** `find_or_create_counterparty` (поток K) и `create_order` (поток Z). Ключ идемпотентности — один на
+  логическую операцию; по умолчанию производный (UUID v5 от `external_ref` или налоговой идентификации), поэтому
+  повтор шага после сбоя не создаёт второй документ.
+- **События 1С.** `product.updated`, `price.updated`, `stock.updated`, `order.status_changed`: подпись HMAC-SHA256,
+  окно 300 с, разбор конверта, dedup по `event_id` тела (`claim` / `release`).
+- **Ошибки.** `OneCApiError` с кодом Problem из контракта, `extensions` и `retry_after`. Повторы — только сбой
+  транспорта, 408, 429, 5xx; длинный `Retry-After` (API выключен в 1С) возвращается вызывающему.
 
-- EnterpriseData чтение/запись (Номенклатура, Заказ, Контрагент)
-- HTTPСервисы 1С для real-time-операций
-- Webhook-receiver с HMAC-валидацией
-- Поддержка УТ 11.5, КА 2.5, ERP 2.5 через общий слой
-
-## Установка
-
-```bash
-pip install intelbit-floweon-connector-onec
-```
+Требование к 1С: расширение `intelbit_1C` с включённым интеграционным API (выключатель в
+настройках расширения). Реализация API в расширении — следующий шаг линии, до неё коннектор
+проверяется на моке по контракту.
 
 ## Быстрый старт
 
 ```python
-from intelbit_floweon_connector_onec import OneCConnector
+from intelbit_floweon_connector_onec import ExternalRef, OneCConnector, OrderCreate
 
-connector = OneCConnector(
-    config={
-        "base_url": "http://your-1c-server/base",
-        "username": "floweon_user",
-        "password": "secret",
-    }
-)
-# v0.0.1: методы — stubs, реализация в v0.1.0
+async with OneCConnector(config) as connector:  # см. docs/CONFIGURATION.md
+    async for product in connector.iter_products():
+        ...
+    result = await connector.create_order(order)  # result.created, result.order
 ```
 
-## Конфигурация
+Полный пример — [examples/basic_usage.py](examples/basic_usage.py).
 
-Параметры подключения — в [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+В ядре Фловеона коннектор — плагин `type: "intelbit.connector.onec"` (`OneCPlugin`): сущности read/write и формат
+событий — [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#плагин-ядра), фрагмент пресета —
+[examples/preset-snippet.yaml](examples/preset-snippet.yaml).
+
+## Разработка
+
+```bash
+uv sync --locked --extra dev
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest            # модульные тесты
+uv run pytest -m contract  # коннектор ↔ мок 1С, тела и ответы сверяются со схемами контракта
+```
 
 ## Связанные проекты
 

@@ -1,0 +1,1148 @@
+openapi: 3.1.0
+info:
+  title: intelbit_1C — интеграционный API
+  version: "0.1.0"
+  summary: Контракт между расширением intelbit_1C и шиной Интелбит.Фловеон (коннектор intelbit-floweon-connector-onec).
+  description: |
+    Интеграционный API общего расширения 1С линейки. Потребитель — коннектор
+    `intelbit-floweon-connector-onec`; первый сценарий — пресет `ut-b24` (1С:УТ 11.5 ↔ Bitrix24 коробка),
+    потоки K (контрагенты), N (номенклатура и цены), O (остатки), Z (заказ). Потоки P (оплаты и
+    отгрузки) и S (сверка) в версию 0.1 не входят.
+
+    ## Чем отличается от портального API
+
+    Портальный API работает в контексте одного клиента: клиента задают
+    `country`/`tax_id`/`kpp` запроса. Интеграционный API — служебный доступ шины ко всей базе:
+    клиента выбирает тело запроса (`counterparty_id`), списки не фильтруются по клиенту.
+
+    ## Общие правила (как у портального API)
+
+    - **Публикация.** Отдельный HTTP-сервис расширения, корень `/hs/intelbit-1c-integration`, все пути — с `/v1`.
+    - **Включение.** Отдельный выключатель в настройках расширения. Выключенный API на любой путь отвечает
+      `503 upstream_unavailable` с `Retry-After: 300` до чтения тела и проверки токена. Состояние —
+      `apis.integration` в `/system/info`.
+    - **Аутентификация.** `Authorization: Bearer <JWT>`, RS256, `typ=at+jwt`, `kid` обязателен, `scope` —
+      строка со скопом `integration.sync`. Без скопа — `403 forbidden`. Basic-аутентификации нет.
+      Токен выпускает и подписывает сам Фловеон: свой ключ, JWKS — на адресе Фловеона.
+      1С проверяет токен по отдельным настройкам доверия интеграционного API (issuer, audience, адрес JWKS),
+      независимой от портальной. Сервер авторизации у клиента не нужен.
+    - **mTLS** — как у портального API: отпечаток из `X-Client-Cert-Fingerprint` сверяется со списком
+      зарегистрированных сертификатов в 1С.
+    - **Идемпотентность.** Каждая мутация — с `Idempotency-Key` (UUID). Повтор с тем же ключом и телом —
+      сохранённый ответ (TTL 24 ч, только ответы 2xx); тот же ключ с другим телом — `409 conflict`.
+    - **Совместимость.** Запись проходит проверку совместимости расширения: не хватает возможности
+      конфигурации или строгий режим на непроверенном релизе — `422 write_not_allowed` с именами недостающих
+      возможностей в `extensions.missing_capabilities`. Чтение работает на любом поддерживаемом релизе.
+    - **Ответы.** `application/json; charset=utf-8`, `X-Request-Id`, `traceparent`; `ETag W/"…"` на `200 GET`,
+      `If-None-Match` → `304`. Ошибки — `application/problem+json` (RFC 7807, схема `Problem`); текст исключений
+      1С в `detail` не попадает, только в журнал регистрации.
+    - **Идентификаторы** — UUID ссылок 1С (`УникальныйИдентификатор()`). Деньги — `Money` (минорные единицы
+      строкой, ISO 4217). Количества — JSON-число, может быть дробным.
+    - **Пагинация** — `cursor` + `limit`, ответ `{items, next_cursor}`; `next_cursor = null` — конец выборки.
+      Курсор непрозрачен и стабилен при вставках: полная выгрузка по курсору не теряет и не повторяет строки,
+      записанные во время обхода раньше позиции курсора.
+
+    ## События 1С → Фловеон
+
+    Раздел `webhooks`. Отправляет регламентное задание расширения из журнала событий: POST на адрес приёмника Фловеона, тело — `IntegrationEvent`, подпись
+    `X-Signature: t=<unix>,v1=<hex>` (HMAC-SHA256 от `"<t>."` + байты тела; `t` — время этой попытки, подпись
+    считается заново при каждом повторе), `X-Event-Id`, `X-Event-Type`.
+    Ответ 2xx — доставлено; нет ответа, 408, 429, 5xx — повтор по графику (`Retry-After`, предел 10);
+    прочие 4xx — ошибка события. Одно событие — один ключ (товар, пара товар+склад, заказ); пока событие
+    ключа не отправлено, новые изменения того же ключа склеиваются с ним. `data` — текущее состояние
+    ключа на момент отправки, посчитанное тем же кодом, что и ответ API.
+    Получатели: в журнале событий у события есть поле «получатель» (портал или
+    интеграция). Событие ставится отдельно каждому включённому получателю, которому нужен этот тип; статус,
+    повторы и склейка у каждого получателя свои. Адрес приёмника и секрет подписи Фловеона — отдельные
+    настройки расширения, независимые от портальных; недоступный портал не задерживает события Фловеону.
+  contact:
+    name: Команда Интелбит
+    url: https://intelbit.ru
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: https://example.invalid/hs/intelbit-1c-integration/v1
+    description: Публикация базы 1С (адрес задаёт администратор 1С)
+  - url: http://localhost:4012
+    description: Локальный мок (Prism)
+
+tags:
+  - name: Reference
+    description: Справочные данные для потоков — организации, склады, виды цен.
+  - name: Counterparties
+    description: Поток K — контрагенты (поиск, чтение, создание).
+  - name: Catalog
+    description: Поток N — номенклатура и цены.
+  - name: Stock
+    description: Поток O — остатки.
+  - name: Orders
+    description: Поток Z — заказ клиента.
+
+security:
+  - bearerAuth: []
+
+paths:
+  /organizations:
+    get:
+      operationId: listOrganizations
+      tags: [Reference]
+      summary: Организации базы
+      description: Собственные организации (не группы, без пометки удаления). Нужны для заказа.
+      responses:
+        "200":
+          description: Список организаций
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Organization" }
+        "304": { $ref: "#/components/responses/NotModified" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+  /warehouses:
+    get:
+      operationId: listWarehouses
+      tags: [Reference]
+      summary: Склады
+      description: |
+        Склады базы (не группы, без пометки удаления), без фильтра по типу склада: какие склады видны в
+        Bitrix24, решает пресет. Признак `wholesale` — тот же, по которому склады фильтрует портальный API.
+      responses:
+        "200":
+          description: Список складов
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Warehouse" }
+        "304": { $ref: "#/components/responses/NotModified" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+  /price-types:
+    get:
+      operationId: listPriceTypes
+      tags: [Reference]
+      summary: Виды цен
+      description: Все виды цен базы без пометки удаления; базовый для портала отмечен `base`.
+      responses:
+        "200":
+          description: Список видов цен
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/PriceType" }
+        "304": { $ref: "#/components/responses/NotModified" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+  /counterparties:
+    get:
+      operationId: listCounterparties
+      tags: [Counterparties]
+      summary: Контрагенты — выгрузка или поиск по налоговой идентификации
+      description: |
+        Без `tax_id` — постраничная выгрузка всех контрагентов (без пометки удаления, не группы).
+        С `country` и `tax_id` (и `kpp`, если есть) — поиск: все контрагенты с этой идентификацией,
+        обычно ноль или один. Больше одного — дубли в 1С, решает потребитель (пресет ставит задачу).
+        Поиск учитывает страну: для `RU` сравнивается ИНН, для других стран — налоговый номер
+        (в портальном API страна пока не учитывается).
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - name: country
+          in: query
+          description: ISO 3166-1 alpha-2. Обязателен вместе с `tax_id`.
+          schema: { type: string, minLength: 2, maxLength: 2 }
+        - name: tax_id
+          in: query
+          schema: { type: string }
+        - name: kpp
+          in: query
+          description: Только для `RU`; не передаётся у ИП и иностранных контрагентов.
+          schema: { type: string, pattern: "^[0-9]{4}[0-9A-Z]{2}[0-9]{3}$" }
+      responses:
+        "200":
+          description: Страница контрагентов
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CounterpartyPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+    post:
+      operationId: createCounterparty
+      tags: [Counterparties]
+      summary: Найти или создать контрагента (поток K)
+      description: |
+        Сначала поиск по `tax_identity` (правило — как у `listCounterparties`):
+
+        - найден ровно один — `200`, `created: false`; существующий контрагент **не изменяется**
+          (реквизиты и банковские счета из тела не применяются — обновление контрагента в 0.1 не входит);
+        - найдено больше одного — `409 ambiguous_counterparty`, `extensions.candidates` — их UUID;
+        - не найден — создаются партнёр (или берётся `partner_id`), контрагент и банковские счета — `201`,
+          `created: true`.
+
+        Всё создаётся в одной транзакции: при ошибке в базе не остаётся ни партнёра, ни контрагента.
+        Повтор с тем же `Idempotency-Key` и телом возвращает сохранённый ответ, даже если контрагента
+        с тех пор изменили.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CounterpartyCreate" }
+      responses:
+        "200":
+          description: Контрагент уже был — возвращён существующий
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CounterpartyResult" }
+        "201":
+          description: Контрагент создан
+          headers:
+            Location:
+              description: Путь созданного контрагента.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CounterpartyResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: "`partner_id` передан, но такого партнёра нет (Problem, code `not_found`)"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/WriteNotAllowed" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+  /counterparties/{id}:
+    get:
+      operationId: getCounterparty
+      tags: [Counterparties]
+      summary: Контрагент по UUID
+      description: Контрагент с партнёром, налоговой идентификацией и банковскими счетами.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Контрагент
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Counterparty" }
+        "304": { $ref: "#/components/responses/NotModified" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+  /products:
+    get:
+      operationId: listProducts
+      tags: [Catalog]
+      summary: Номенклатура — выгрузка
+      description: |
+        Постраничная выгрузка номенклатуры (не группы). Помеченные на удаление отдаются с `archived: true`,
+        чтобы потребитель мог снять товар с публикации. `ids` — выборка конкретных товаров (до 200),
+        без курсора. Инкрементальная синхронизация — событиями `product.updated`; выгрузка по курсору —
+        для первичной загрузки и сверки.
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Ids"
+      responses:
+        "200":
+          description: Страница товаров
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProductPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+  /products/{id}:
+    get:
+      operationId: getProduct
+      tags: [Catalog]
+      summary: Товар по UUID
+      description: Товар в том же виде, что в выгрузке и в событии `product.updated`.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Товар
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Product" }
+        "304": { $ref: "#/components/responses/NotModified" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+  /prices:
+    get:
+      operationId: listPrices
+      tags: [Catalog]
+      summary: Цены по виду цен
+      description: |
+        Действующие на сегодня цены одного вида цен (срез последних), за единицу хранения товара,
+        без характеристик, серий и упаковок — как базовая цена портального API. Товар без цены
+        этого вида в выдачу не попадает.
+      parameters:
+        - name: price_type_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/ProductIds"
+      responses:
+        "200":
+          description: Страница цен
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PricePage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Вида цен нет (Problem, code `not_found`)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+  /stock:
+    get:
+      operationId: listStock
+      tags: [Stock]
+      summary: Остатки по складам
+      description: |
+        Остатки на текущий момент по парам товар+склад. Расчёт — тот же, что у портального API
+        и события `stock.updated`: `available = on_hand − reserved` (в УТ 11.5 — `ВНаличии − КОтгрузке`
+        регистра `ТоварыНаСкладах`). Пары с нулём во всех полях не выводятся.
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/ProductIds"
+        - name: warehouse_ids
+          in: query
+          description: UUID складов через запятую, до 200. Без параметра — все склады.
+          style: form
+          explode: false
+          schema:
+            type: array
+            maxItems: 200
+            items: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Страница остатков
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StockPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+  /orders:
+    get:
+      operationId: findOrders
+      tags: [Orders]
+      summary: Заказы по внешней ссылке
+      description: |
+        Поиск заказов клиента, созданных по объекту внешней системы (`external_ref`). Нужен потребителю,
+        чтобы после сбоя узнать, создан ли уже заказ по сделке, не полагаясь на ключ идемпотентности
+        (его срок — 24 ч). Обычно ноль или один заказ.
+      parameters:
+        - name: external_system
+          in: query
+          required: true
+          schema: { $ref: "#/components/schemas/ExternalSystem" }
+        - name: external_id
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 64 }
+      responses:
+        "200":
+          description: Найденные заказы
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Order" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+    post:
+      operationId: createOrder
+      tags: [Orders]
+      summary: Создать заказ клиента (поток Z)
+      description: |
+        Создаёт документ «Заказ клиента» (Q-3) и записывает его без проведения, со статусом «Не согласован»:
+        согласование, обеспечение и проведение — работа менеджера в 1С.
+
+        - Клиент — партнёр контрагента `counterparty_id`; соглашение — `agreement_id` или действующее
+          соглашение партнёра (типовое, если индивидуального нет); не нашлось — `422 invalid_request`.
+        - Цены строк — из тела (`unit_price`), скидка — ручная в процентах. НДС, итоги строк и документа
+          считает 1С по своим правилам и возвращает в ответе: сравнить с суммой сделки — дело потребителя
+          (правило пресета «сумма 1С ≠ сумме сделки → задача»).
+        - `external_ref` сохраняется в заказе (в УТ 11.5 — «Номер по данным клиента» и «Дата по данным
+          клиента» или реквизит расширения) и ищется `findOrders`.
+        - Заказ с тем же `external_ref` уже есть — `409 duplicate_external_ref`, `extensions.order_id` — его
+          UUID. Потребитель берёт этот заказ (`getOrder`) вместо нового. `409 conflict` — только
+          `Idempotency-Key` с другим телом.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OrderCreate" }
+      responses:
+        "201":
+          description: Заказ создан
+          headers:
+            Location:
+              description: Путь созданного заказа.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: Нет контрагента, организации, склада, соглашения или товара из тела (Problem, code `not_found`, `extensions.field` — поле тела)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/WriteNotAllowed" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+  /orders/{id}:
+    get:
+      operationId: getOrder
+      tags: [Orders]
+      summary: Заказ клиента по UUID
+      description: Заказ с итогами и статусом по расчёту 1С.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Заказ
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "304": { $ref: "#/components/responses/NotModified" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+webhooks:
+  product.updated:
+    post:
+      operationId: onProductUpdated
+      tags: [Catalog]
+      summary: Товар изменён (поток N)
+      description: |
+        Запись элемента номенклатуры: создание, изменение реквизитов из `Product`, пометка удаления
+        (`archived: true`).
+      parameters:
+        - $ref: "#/components/parameters/XSignature"
+        - $ref: "#/components/parameters/XEventId"
+        - $ref: "#/components/parameters/XEventType"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventProductUpdated" }
+      responses:
+        "202": { $ref: "#/components/responses/EventAccepted" }
+        "400": { $ref: "#/components/responses/EventRejected" }
+        "401": { $ref: "#/components/responses/EventRejected" }
+  price.updated:
+    post:
+      operationId: onPriceUpdated
+      tags: [Catalog]
+      summary: Цена изменена (поток N)
+      description: |
+        Запись цены товара по виду цен. В отличие от портального события, приходит для каждого вида цен
+        (`price_type_id`), а не только для базового. `price = null` — цены этого вида у товара больше нет.
+      parameters:
+        - $ref: "#/components/parameters/XSignature"
+        - $ref: "#/components/parameters/XEventId"
+        - $ref: "#/components/parameters/XEventType"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventPriceUpdated" }
+      responses:
+        "202": { $ref: "#/components/responses/EventAccepted" }
+        "400": { $ref: "#/components/responses/EventRejected" }
+        "401": { $ref: "#/components/responses/EventRejected" }
+  stock.updated:
+    post:
+      operationId: onStockUpdated
+      tags: [Stock]
+      summary: Остаток изменён (поток O)
+      parameters:
+        - $ref: "#/components/parameters/XSignature"
+        - $ref: "#/components/parameters/XEventId"
+        - $ref: "#/components/parameters/XEventType"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventStockUpdated" }
+      responses:
+        "202": { $ref: "#/components/responses/EventAccepted" }
+        "400": { $ref: "#/components/responses/EventRejected" }
+        "401": { $ref: "#/components/responses/EventRejected" }
+  order.status_changed:
+    post:
+      operationId: onOrderStatusChanged
+      tags: [Orders]
+      summary: Статус заказа изменён (поток Z, обратная связь)
+      description: |
+        Смена статуса заказа клиента по общему правилу расширения, как в портальном событии.
+        Приходит для всех заказов базы, не только созданных через API; у созданных через API заполнен
+        `external_ref`.
+      parameters:
+        - $ref: "#/components/parameters/XSignature"
+        - $ref: "#/components/parameters/XEventId"
+        - $ref: "#/components/parameters/XEventType"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventOrderStatusChanged" }
+      responses:
+        "202": { $ref: "#/components/responses/EventAccepted" }
+        "400": { $ref: "#/components/responses/EventRejected" }
+        "401": { $ref: "#/components/responses/EventRejected" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Access-token RFC 9068: заголовок `alg=RS256`, `typ=at+jwt`, `kid`; `iss`, `aud` — по настройкам
+        доверия интеграционного API; `scope` — строка, должна содержать `integration.sync`;
+        `exp`, `iat`, `nbf` — целые секунды Unix, допуск часов 60 с; токен не больше 8 КБ.
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Cursor:
+      name: cursor
+      in: query
+      description: Непрозрачный курсор из `next_cursor` предыдущей страницы.
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+    Ids:
+      name: ids
+      in: query
+      description: UUID через запятую, до 200. С `ids` курсор не используется.
+      style: form
+      explode: false
+      schema:
+        type: array
+        maxItems: 200
+        items: { type: string, format: uuid }
+    ProductIds:
+      name: product_ids
+      in: query
+      description: UUID товаров через запятую, до 200. Без параметра — все товары.
+      style: form
+      explode: false
+      schema:
+        type: array
+        maxItems: 200
+        items: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Обязателен на мутациях. UUID; один ключ — одна логическая операция. Запоминаются только ответы 2xx
+        (24 ч): повтор с тем же ключом и телом получает сохранённый ответ. Ответы 4xx и 5xx не запоминаются —
+        повтор выполняется заново (менеджер мог исправить данные в 1С).
+      schema: { type: string, format: uuid }
+    XSignature:
+      name: X-Signature
+      in: header
+      required: true
+      description: "`t=<unix>,v1=<hex>`: HMAC-SHA256 от `\"<t>.\"` + байты тела, секрет приёмника. Окно приёма — 300 с."
+      schema: { type: string, pattern: "^t=[0-9]+,v1=[0-9a-f]{64}$" }
+    XEventId:
+      name: X-Event-Id
+      in: header
+      required: true
+      description: Совпадает с `event_id` тела; ключ дедупликации у приёмника.
+      schema: { type: string, format: uuid }
+    XEventType:
+      name: X-Event-Type
+      in: header
+      required: true
+      description: Совпадает с `event_type` тела.
+      schema: { type: string }
+
+  headers:
+    ETag:
+      description: Слабый ETag представления, `W/"…"`.
+      schema: { type: string }
+    RetryAfter:
+      description: Секунды до повтора.
+      schema: { type: integer }
+
+  responses:
+    NotModified:
+      description: Представление не изменилось с `If-None-Match`.
+    BadRequest:
+      description: Неверные параметры или тело (Problem, code `invalid_request`).
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Unauthenticated:
+      description: Нет токена, токен неверен или просрочен (Problem, code `unauthenticated`). Причина — в журнале, не в ответе.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Forbidden:
+      description: Нет скопа `integration.sync` или отпечаток mTLS не зарегистрирован (Problem, code `forbidden`).
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotFound:
+      description: Объекта нет (Problem, code `not_found`).
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Conflict:
+      description: |
+        Конфликт (Problem): `conflict` — `Idempotency-Key` с другим телом; `duplicate_external_ref` — заказ
+        с тем же `external_ref` уже есть (`extensions.order_id`); `ambiguous_counterparty` — по налоговой
+        идентификации несколько контрагентов (`extensions.candidates`).
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    WriteNotAllowed:
+      description: |
+        Запись запрещена слоем совместимости (Problem, code `write_not_allowed`,
+        `extensions.missing_capabilities` — имена возможностей из `compatibility.yaml`, пусто — строгий режим
+        на непроверенном релизе) или не выполнено бизнес-условие 1С (Problem, code `invalid_request`, например
+        у партнёра нет действующего соглашения).
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    InternalError:
+      description: Внутренняя ошибка (Problem, code `internal_error`); подробности — в журнале регистрации.
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    UpstreamUnavailable:
+      description: |
+        API выключен в настройках (`Retry-After: 300`) или JWKS недоступен (`Retry-After: 60`)
+        (Problem, code `upstream_unavailable`).
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    EventAccepted:
+      description: |
+        Событие принято. Повтор уже принятого `event_id` — тоже 202: отправитель любой 2xx считает доставкой.
+    EventRejected:
+      description: |
+        Приёмник отверг событие: неверная подпись или окно времени (401), битое тело (400). 1С помечает
+        событие ошибкой и не повторяет.
+
+  schemas:
+    Money:
+      type: object
+      required: [amount, currency]
+      properties:
+        amount:
+          type: string
+          pattern: "^-?[0-9]+$"
+          description: Сумма в минорных единицах (копейки), строкой.
+          examples: ["1234500"]
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          description: ISO 4217.
+          examples: [RUB]
+
+    TaxIdentity:
+      type: object
+      description: |
+        Налоговая идентификация. Для `RU`: `tax_id` — ИНН (10 цифр юрлицо, 12 — ИП и физлицо),
+        `kpp` — для юрлиц. Для других стран — «Налоговый номер» 1С, `kpp` нет.
+      required: [country, tax_id]
+      properties:
+        country: { type: string, minLength: 2, maxLength: 2, examples: [RU] }
+        tax_id: { type: string, examples: ["5032330160"] }
+        kpp:
+          type: [string, "null"]
+          pattern: "^[0-9]{4}[0-9A-Z]{2}[0-9]{3}$"
+          examples: ["503201001"]
+
+    ExternalSystem:
+      type: string
+      description: Система, из которой пришёл объект. Список расширяется вместе с пресетами.
+      enum: [bitrix24]
+
+    ExternalRef:
+      type: object
+      description: Ссылка на объект внешней системы (сделка, компания Bitrix24).
+      required: [system, id]
+      properties:
+        system: { $ref: "#/components/schemas/ExternalSystem" }
+        id: { type: string, minLength: 1, maxLength: 64, examples: ["1842"] }
+
+    Organization:
+      type: object
+      required: [id, name, tax_identity]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        tax_identity: { $ref: "#/components/schemas/TaxIdentity" }
+
+    Warehouse:
+      type: object
+      required: [id, name, wholesale]
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string }
+        name: { type: string }
+        wholesale:
+          type: boolean
+          description: Оптовый склад (в УТ — тип склада «Оптовый»); без возможности `ТипСклада` — `true`.
+
+    PriceType:
+      type: object
+      required: [id, name, currency]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, examples: ["Оптовая"] }
+        currency: { type: string, minLength: 3, maxLength: 3 }
+        vat_included:
+          type: [boolean, "null"]
+          description: Цена включает НДС; `null` — конфигурация не хранит признак.
+        base:
+          type: boolean
+          description: Это базовый вид цены из настроек расширения.
+
+    BankAccount:
+      type: object
+      required: [bik, account]
+      properties:
+        bik: { type: string, pattern: "^[0-9]{9}$" }
+        account: { type: string, pattern: "^[0-9]{20}$", description: Расчётный счёт. }
+        correspondent_account: { type: string, pattern: "^[0-9]{20}$" }
+        bank_name: { type: string }
+        currency: { type: string, minLength: 3, maxLength: 3, default: RUB }
+
+    LegalForm:
+      type: string
+      description: |
+        `legal_entity` — юрлицо РФ; `individual_entrepreneur` — ИП; `individual` — физлицо;
+        `foreign` — иностранный контрагент.
+      enum: [legal_entity, individual_entrepreneur, individual, foreign]
+
+    Counterparty:
+      type: object
+      required: [id, partner_id, name, legal_form, tax_identity, archived]
+      properties:
+        id: { type: string, format: uuid, description: UUID контрагента. }
+        partner_id: { type: string, format: uuid, description: UUID партнёра (клиента) контрагента. }
+        name: { type: string, description: Рабочее наименование. }
+        full_name: { type: string, description: Полное (юридическое) наименование. }
+        legal_form: { $ref: "#/components/schemas/LegalForm" }
+        tax_identity: { $ref: "#/components/schemas/TaxIdentity" }
+        ogrn: { type: [string, "null"], pattern: "^([0-9]{13}|[0-9]{15})$" }
+        legal_address: { type: [string, "null"] }
+        bank_accounts:
+          type: array
+          items: { $ref: "#/components/schemas/BankAccount" }
+        archived: { type: boolean, description: Помечен на удаление. }
+
+    CounterpartyPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Counterparty" }
+        next_cursor: { type: [string, "null"] }
+
+    CounterpartyCreate:
+      type: object
+      required: [name, legal_form, tax_identity]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        full_name: { type: string, maxLength: 1000 }
+        legal_form: { $ref: "#/components/schemas/LegalForm" }
+        tax_identity: { $ref: "#/components/schemas/TaxIdentity" }
+        ogrn: { type: string, pattern: "^([0-9]{13}|[0-9]{15})$" }
+        legal_address:
+          type: string
+          maxLength: 1000
+          description: Юридический адрес одной строкой (контактная информация 1С, без разбора по классификатору).
+        actual_address: { type: string, maxLength: 1000 }
+        phone: { type: string, maxLength: 100 }
+        email: { type: string, format: email }
+        bank_accounts:
+          type: array
+          maxItems: 20
+          items: { $ref: "#/components/schemas/BankAccount" }
+        partner_id:
+          type: string
+          format: uuid
+          description: Привязать к существующему партнёру; без поля — создаётся новый партнёр-клиент.
+        external_ref:
+          description: Компания внешней системы. В 0.1 не сохраняется в 1С — связь держит потребитель; поле — для журнала.
+          allOf: [{ $ref: "#/components/schemas/ExternalRef" }]
+
+    CounterpartyResult:
+      type: object
+      required: [created, counterparty]
+      properties:
+        created: { type: boolean, description: "`true` — создан этим запросом; `false` — найден существующий." }
+        counterparty: { $ref: "#/components/schemas/Counterparty" }
+
+    Unit:
+      type: object
+      required: [name]
+      properties:
+        id: { type: [string, "null"], format: uuid }
+        code: { type: [string, "null"], description: "Код ОКЕИ, если задан.", examples: ["796"] }
+        name: { type: string, examples: [шт] }
+
+    ProductKind:
+      type: string
+      enum: [goods, service, work]
+
+    Product:
+      type: object
+      required: [id, name, kind, unit, archived]
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string }
+        sku: { type: [string, "null"], description: Артикул. }
+        name: { type: string }
+        full_name: { type: string }
+        kind: { $ref: "#/components/schemas/ProductKind" }
+        unit: { $ref: "#/components/schemas/Unit" }
+        vat_rate:
+          type: [string, "null"]
+          description: Ставка НДС по умолчанию — `22`, `20`, `10`, `7`, `5`, `0` (проценты строкой) или `none` (без НДС).
+          examples: ["20"]
+        group_id: { type: [string, "null"], format: uuid, description: UUID родительской группы номенклатуры. }
+        archived: { type: boolean, description: Помечен на удаление. }
+
+    ProductPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Product" }
+        next_cursor: { type: [string, "null"] }
+
+    PriceRow:
+      type: object
+      required: [product_id, price_type_id, price, effective_at]
+      properties:
+        product_id: { type: string, format: uuid }
+        price_type_id: { type: string, format: uuid }
+        price: { $ref: "#/components/schemas/Money" }
+        effective_at: { type: string, format: date-time, description: Дата установки цены. }
+
+    PricePage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/PriceRow" }
+        next_cursor: { type: [string, "null"] }
+
+    StockRow:
+      type: object
+      required: [product_id, warehouse_id, on_hand, reserved, available]
+      properties:
+        product_id: { type: string, format: uuid }
+        warehouse_id: { type: string, format: uuid }
+        on_hand: { type: number, description: В наличии. }
+        reserved: { type: number, description: К отгрузке (зарезервировано). }
+        available:
+          type: number
+          description: "`on_hand − reserved`; может быть отрицательным, никто не обрезает."
+
+    StockPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/StockRow" }
+        next_cursor: { type: [string, "null"] }
+
+    OrderStatus:
+      type: string
+      description: Статус по общему правилу расширения (как в портальном API).
+      enum: [draft, submitted, confirmed, shipping, delivered, cancelled]
+
+    OrderLineCreate:
+      type: object
+      required: [product_id, quantity, unit_price]
+      properties:
+        product_id: { type: string, format: uuid }
+        quantity: { type: number, exclusiveMinimum: 0 }
+        unit_price:
+          description: Цена за единицу хранения, с НДС или без — по соглашению (виду цен) заказа.
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+        discount_percent: { type: number, minimum: 0, maximum: 100, default: 0 }
+
+    OrderCreate:
+      type: object
+      required: [organization_id, counterparty_id, currency, lines, external_ref]
+      properties:
+        organization_id: { type: string, format: uuid }
+        counterparty_id: { type: string, format: uuid }
+        agreement_id:
+          type: string
+          format: uuid
+          description: Соглашение с клиентом; без поля — действующее соглашение партнёра.
+        warehouse_id: { type: string, format: uuid, description: Без поля — склад из соглашения или настроек 1С. }
+        currency: { type: string, minLength: 3, maxLength: 3 }
+        desired_shipment_date: { type: string, format: date }
+        comment: { type: string, maxLength: 1000 }
+        external_ref: { $ref: "#/components/schemas/ExternalRef" }
+        lines:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items: { $ref: "#/components/schemas/OrderLineCreate" }
+
+    OrderLine:
+      type: object
+      required: [line_number, product_id, quantity, unit_price, discount_percent, total, vat]
+      properties:
+        line_number: { type: integer, minimum: 1 }
+        product_id: { type: string, format: uuid }
+        quantity: { type: number }
+        unit_price: { $ref: "#/components/schemas/Money" }
+        discount_percent: { type: number }
+        total: { description: "Сумма строки после скидок, как в 1С.", allOf: [{ $ref: "#/components/schemas/Money" }] }
+        vat: { description: НДС строки., allOf: [{ $ref: "#/components/schemas/Money" }] }
+        cancelled: { type: boolean, default: false, description: Строка отменена в 1С. }
+
+    Order:
+      type: object
+      required: [id, number, date, status, status_1c, organization_id, counterparty_id, total, vat_total, lines]
+      properties:
+        id: { type: string, format: uuid }
+        number: { type: string, examples: ["УТ-00012345"] }
+        date: { type: string, format: date-time }
+        posted: { type: boolean, description: Проведён. }
+        status: { $ref: "#/components/schemas/OrderStatus" }
+        status_1c: { type: string, description: Статус документа 1С как есть (имя значения перечисления)., examples: [НеСогласован] }
+        organization_id: { type: string, format: uuid }
+        counterparty_id: { type: string, format: uuid }
+        partner_id: { type: string, format: uuid }
+        agreement_id: { type: [string, "null"], format: uuid }
+        warehouse_id: { type: [string, "null"], format: uuid }
+        desired_shipment_date: { type: [string, "null"], format: date }
+        comment: { type: string }
+        external_ref:
+          oneOf:
+            - { $ref: "#/components/schemas/ExternalRef" }
+            - { type: "null" }
+        total: { description: Сумма документа по расчёту 1С., allOf: [{ $ref: "#/components/schemas/Money" }] }
+        vat_total: { $ref: "#/components/schemas/Money" }
+        lines:
+          type: array
+          items: { $ref: "#/components/schemas/OrderLine" }
+
+    IntegrationEvent:
+      type: object
+      description: |
+        Конверт события. `committed_at` — момент фиксации транзакции в 1С (ставит отправщик): данные
+        события доступны через API, если `now ≥ committed_at`. Порядок событий одного ключа — по
+        `committed_at`, а не по времени прихода.
+      required: [event_id, event_type, occurred_at, committed_at, source, data]
+      properties:
+        event_id: { type: string, format: uuid }
+        event_type:
+          type: string
+          enum: [product.updated, price.updated, stock.updated, order.status_changed]
+        occurred_at: { type: string, format: date-time }
+        committed_at: { type: string, format: date-time }
+        source:
+          type: object
+          description: Какая база отправила событие — для пресетов с несколькими базами 1С (этап 2, Q-2).
+          required: [infobase_id, extension_version]
+          properties:
+            infobase_id:
+              type: string
+              description: Идентификатор базы (стабильный, задаётся при установке расширения).
+            extension_version: { type: string, examples: ["0.3.0"] }
+        data: { type: object }
+
+    EventProductUpdated:
+      allOf:
+        - $ref: "#/components/schemas/IntegrationEvent"
+        - type: object
+          properties:
+            event_type: { const: product.updated }
+            data: { $ref: "#/components/schemas/Product" }
+
+    EventPriceUpdated:
+      allOf:
+        - $ref: "#/components/schemas/IntegrationEvent"
+        - type: object
+          properties:
+            event_type: { const: price.updated }
+            data:
+              type: object
+              required: [product_id, price_type_id, price]
+              properties:
+                product_id: { type: string, format: uuid }
+                price_type_id: { type: string, format: uuid }
+                price:
+                  oneOf:
+                    - { $ref: "#/components/schemas/Money" }
+                    - { type: "null" }
+                effective_at: { type: [string, "null"], format: date-time }
+
+    EventStockUpdated:
+      allOf:
+        - $ref: "#/components/schemas/IntegrationEvent"
+        - type: object
+          properties:
+            event_type: { const: stock.updated }
+            data: { $ref: "#/components/schemas/StockRow" }
+
+    EventOrderStatusChanged:
+      allOf:
+        - $ref: "#/components/schemas/IntegrationEvent"
+        - type: object
+          properties:
+            event_type: { const: order.status_changed }
+            data:
+              type: object
+              required: [order_id, number, to_status, status_1c]
+              properties:
+                order_id: { type: string, format: uuid }
+                number: { type: string }
+                from_status:
+                  oneOf:
+                    - { $ref: "#/components/schemas/OrderStatus" }
+                    - { type: "null" }
+                to_status: { $ref: "#/components/schemas/OrderStatus" }
+                status_1c: { type: string }
+                external_ref:
+                  oneOf:
+                    - { $ref: "#/components/schemas/ExternalRef" }
+                    - { type: "null" }
+                total: { $ref: "#/components/schemas/Money" }
+
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type: { type: string, format: uri, examples: ["https://errors.intelbit.ru/1c/ambiguous_counterparty"] }
+        title: { type: string }
+        status: { type: integer }
+        code:
+          type: string
+          enum:
+            - invalid_request
+            - unauthenticated
+            - forbidden
+            - not_found
+            - conflict
+            - duplicate_external_ref
+            - ambiguous_counterparty
+            - write_not_allowed
+            - upstream_unavailable
+            - internal_error
+        detail: { type: string }
+        instance: { type: string }
+        trace_id: { type: string, description: W3C traceparent запроса. }
+        extensions:
+          type: object
+          additionalProperties: true
+          description: |
+            Поля по коду: `missing_capabilities` (write_not_allowed), `candidates` (ambiguous_counterparty),
+            `order_id` (duplicate_external_ref), `field` (not_found, invalid_request).

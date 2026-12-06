@@ -1,0 +1,25 @@
+{
+  "event_id": "aaaaaaaa-0000-4000-8000-000000000004",
+  "event_type": "order.status_changed",
+  "occurred_at": "2026-12-06T09:00:00+03:00",
+  "committed_at": "2026-12-06T09:00:01+03:00",
+  "source": {
+    "infobase_id": "3f1d2c4b-0000-4000-8000-000000000001",
+    "extension_version": "0.3.0"
+  },
+  "data": {
+    "order_id": "44444444-4444-4444-8444-444444444441",
+    "number": "УТ-00012345",
+    "from_status": "draft",
+    "to_status": "confirmed",
+    "status_1c": "КОбеспечению",
+    "external_ref": {
+      "system": "bitrix24",
+      "id": "1842"
+    },
+    "total": {
+      "amount": "9980000",
+      "currency": "RUB"
+    }
+  }
+}

@@ -6,20 +6,52 @@
 - **D-5 §1.3** — Объём MVP: УТ 11.5, КА 2.5, ERP 2.5 через общий слой.
 - **ADR-001** — Архитектура Фловеона. Плагины — L4 модели расширений.
 
-## Протоколы интеграции с 1С
+## Протокол интеграции с 1С
 
-| Протокол | Модуль | Статус |
-|---|---|---|
-| EnterpriseData | `enterprise_data.py` | Stub (фаза 3) |
-| HTTPСервисы 1С | `http_service.py` | Stub (фаза 3) |
-| ODATA | `odata.py` | Stub (фаза 3) |
-| Webhook (обратный вызов) | `webhooks.py` | Stub (фаза 3) |
+С 0.3.0 — один протокол: интеграционный API общего расширения `intelbit_1C`, контракт
+`contracts/integration/openapi.yaml`. OData, EnterpriseData и HTTP-сервис `/api/orders/` удалены: в пресете `ut-b24`
+цены и остатки идут из 1С, а не в 1С, а состав и правила записи держит расширение.
+
+| Модуль | Что делает |
+|---|---|
+| `auth.py` | `JwtSigner`: RS256-токен для 1С и JWKS для публикации |
+| `client.py` | HTTP: токен, mTLS, повторы с `Retry-After`, разбор Problem, детерминированное тело |
+| `models.py` | Модели схем контракта |
+| `connector.py` | `OneCConnector`: потоки K, N, O, Z, производные ключи идемпотентности, курсоры |
+| `webhooks.py` | Подпись, окно времени, конверт событий, dedup |
+| `plugin.py` | `OneCPlugin`: плагин ядра Фловеона (`ConnectorPlugin` SDK, entry point `intelbit.connector.onec`) |
+
+## Плагин ядра
+
+Ядро Фловеона запускает коннектор отдельным процессом через `PluginEntrypoint` SDK и вызывает
+`read(entity, params)`, `write(entity, data)`, `subscribe(headers, body)`.
+
+| read | Параметры |
+|---|---|
+| `organization`, `warehouse`, `price_type` | — |
+| `counterparty` | `id` \| `country` + `tax_id` [+ `kpp`] \| полная выгрузка (`limit`) |
+| `product` | `id` \| `ids` \| полная выгрузка (`limit`) |
+| `price` | `price_type_id` [+ `product_ids`] |
+| `stock` | [`product_ids`], [`warehouse_ids`] |
+| `order` | `id` \| `external_system` + `external_id` |
+| `jwks` | — (одна запись: JWKS для публикации ядром) |
+
+`write`: `counterparty` (тело `CounterpartyCreate`) → `{created, counterparty}`; `order` (тело `OrderCreate`) →
+`{created, order}`. Необязательный `idempotency_key` в данных; без него — производный ключ коннектора.
+
+`subscribe` → событие ядра `{event, idempotency_key, entity, entity_id, occurred_at, source, data}`: `event` —
+тип без точки (`product_updated`, `price_updated`, `stock_updated`, `order_status_changed`), `idempotency_key` —
+`event_id` из тела; дедуп по нему делает ядро. Подлинное событие неизвестного типа — `{"ignored": true}`.
+
+У каждого вызова своя сессия (`OneCConnector.session()`) со своим пулом соединений, который закрывается в конце
+вызова: ADR-006 запрещает держать соединения между вызовами, а PluginRunner (SDK 0.3) выполняет несколько вызовов
+параллельно в одном event loop. Ключ подписи и кэш токена — общие.
 
 ## Аутентификация
 
-- Basic Auth — для dev/test 1С
-- OAuth2 Client Credentials — для prod
-- mTLS — опционально для enterprise
+- JWT, который подписывает сам коннектор: 1С проверяет `typ`, `kid`, `iss`, `aud`, `exp` и скоп
+  `integration.sync` по своим настройкам доверия интеграционного API.
+- mTLS — клиентский сертификат; отпечаток сверяет 1С.
 
 ## Поддерживаемые конфигурации 1С
 

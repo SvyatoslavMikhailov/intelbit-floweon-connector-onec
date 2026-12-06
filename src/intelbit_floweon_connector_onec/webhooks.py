@@ -1,30 +1,57 @@
-"""Webhook-receiver: HMAC-SHA256 проверка подписи, replay-защита, dedup через Redis."""
+"""Приём событий 1С: HMAC-SHA256 подписи, окно времени, разбор конверта, dedup через Redis."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
-import json
+import inspect
 import time
+from collections.abc import Mapping
 from typing import Any
 
+from pydantic import TypeAdapter, ValidationError
+
 from intelbit_floweon_connector_onec.exceptions import ConfigurationError
+from intelbit_floweon_connector_onec.models import IntegrationEvent
 
 # Минимальная длина общего секрета HMAC: короче — подбирается/угадывается.
 MIN_SECRET_LENGTH = 16
 
+SUPPORTED_EVENTS = frozenset(
+    ["product.updated", "price.updated", "stock.updated", "order.status_changed"]
+)
+
+_EVENT_ADAPTER: TypeAdapter[IntegrationEvent] = TypeAdapter(IntegrationEvent)
+
 
 class WebhookSignatureError(ValueError):
-    """Ошибка проверки подписи входящего webhook."""
+    """Неверная подпись или окно времени — приёмник отвечает 401."""
 
 
-SUPPORTED_EVENTS = frozenset(
-    ["catalog.updated", "stock.updated", "price.updated", "order.status.changed"]
-)
+class WebhookPayloadError(ValueError):
+    """Тело или заголовки события не по контракту — приёмник отвечает 400."""
+
+
+def _dedup_key(event_id: str) -> str:
+    if not event_id:
+        raise ValueError("Пустой event_id")
+    return f"webhook:dedup:{event_id}"
+
+
+async def _maybe_await(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
+
+
+def _header(headers: Mapping[str, str], name: str) -> str:
+    lowered = name.lower()
+    for key, value in headers.items():
+        if key.lower() == lowered:
+            return value
+    return ""
 
 
 class OneCWebhookReceiver:
-    """Проверка и разбор входящих webhook-событий от 1С."""
+    """Проверка и разбор входящих событий интеграционного API 1С."""
 
     def __init__(self, config: dict[str, Any]) -> None:
         secret = config.get("webhook_secret")
@@ -38,12 +65,12 @@ class OneCWebhookReceiver:
         self._secret: str = secret
         self._replay_window: int = int(config.get("replay_window_sec", 300))
 
-    def verify_signature(self, headers: dict[str, str], body: bytes) -> None:
+    def verify_signature(self, headers: Mapping[str, str], body: bytes) -> None:
         """Проверить X-Signature: t=<unix>,v1=<hex>.
 
         Поднимает WebhookSignatureError при неверной подписи или replay-атаке.
         """
-        sig_header = headers.get("X-Signature") or headers.get("x-signature") or ""
+        sig_header = _header(headers, "X-Signature")
         if not sig_header:
             raise WebhookSignatureError("Заголовок X-Signature отсутствует")
 
@@ -70,27 +97,34 @@ class OneCWebhookReceiver:
 
         payload = f"{timestamp_str}.".encode() + body
         expected = hmac.new(self._secret.encode(), payload, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, v1):
+        # Байты, не str: compare_digest на не-ASCII строке падает TypeError (500 вместо 401).
+        if not hmac.compare_digest(expected.encode(), v1.encode()):
             raise WebhookSignatureError("X-Signature: неверный HMAC-SHA256")
 
-    def deduplicate(self, event_id: str, redis_client: Any) -> bool:
-        """Проверить уникальность события через Redis SET NX.
+    async def claim(self, event_id: str, redis_client: Any) -> bool:
+        """Занять событие через Redis SET NX: True — новое, False — дубликат.
 
-        Возвращает True если событие новое, False если дубликат.
+        Ключ — ``event_id`` из тела (оно под подписью, заголовки — нет). Клиент Redis — синхронный
+        или ``redis.asyncio``. Обработка упала — вызвать ``release``, иначе повтор доставки из 1С
+        отсечётся как дубликат и событие потеряется.
         """
-        key = f"webhook:dedup:{event_id}"
-        result = redis_client.set(key, "1", nx=True, ex=86400)
-        return result is not None
+        result = await _maybe_await(redis_client.set(_dedup_key(event_id), "1", nx=True, ex=86400))
+        return bool(result)
 
-    def parse_event(self, body: bytes) -> dict[str, Any]:
-        """Разобрать тело webhook-события с валидацией типа."""
+    async def release(self, event_id: str, redis_client: Any) -> None:
+        """Снять отметку события после неудачной обработки: 1С повторит доставку."""
+        await _maybe_await(redis_client.delete(_dedup_key(event_id)))
+
+    def parse_event(self, headers: Mapping[str, str], body: bytes) -> IntegrationEvent:
+        """Разобрать конверт события; ``X-Event-Id`` и ``X-Event-Type`` должны совпасть с телом."""
         try:
-            data: dict[str, Any] = json.loads(body)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Невалидный JSON в теле webhook: {exc}") from exc
-
-        event_type: str = data.get("event_type", "")
-        if event_type not in SUPPORTED_EVENTS:
-            raise ValueError(f"Неподдерживаемый тип события: {event_type!r}")
-
-        return data
+            event = _EVENT_ADAPTER.validate_json(body)
+        except ValidationError as exc:
+            raise WebhookPayloadError(
+                f"Событие не по контракту: {exc.error_count()} ошибок"
+            ) from exc
+        if _header(headers, "X-Event-Id") != event.event_id:
+            raise WebhookPayloadError("X-Event-Id не совпадает с event_id тела")
+        if _header(headers, "X-Event-Type") != event.event_type:
+            raise WebhookPayloadError("X-Event-Type не совпадает с event_type тела")
+        return event

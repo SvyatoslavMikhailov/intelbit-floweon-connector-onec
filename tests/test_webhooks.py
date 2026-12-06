@@ -1,4 +1,4 @@
-"""Тесты OneCWebhookReceiver: HMAC, replay, dedup, 4 типа событий."""
+"""OneCWebhookReceiver: HMAC, окно времени, dedup, конверт событий интеграционного API."""
 
 from __future__ import annotations
 
@@ -10,16 +10,34 @@ from pathlib import Path
 
 import fakeredis
 import pytest
+from conftest import WEBHOOK_SECRET as SECRET
+from spec import assert_valid
 
-from intelbit_floweon_connector_onec.webhooks import OneCWebhookReceiver, WebhookSignatureError
+from intelbit_floweon_connector_onec import ConfigurationError
+from intelbit_floweon_connector_onec.models import (
+    OrderStatusChanged,
+    PriceUpdated,
+    ProductUpdated,
+    StockUpdated,
+)
+from intelbit_floweon_connector_onec.webhooks import (
+    OneCWebhookReceiver,
+    WebhookPayloadError,
+    WebhookSignatureError,
+)
 
-FIXTURES = Path(__file__).parent / "fixtures" / "onec-mocks" / "webhooks"
-SECRET = "test-webhook-secret-32-bytes-long"
+EVENTS = Path(__file__).parent / "fixtures" / "events"
+SCHEMAS = {
+    "product.updated": "EventProductUpdated",
+    "price.updated": "EventPriceUpdated",
+    "stock.updated": "EventStockUpdated",
+    "order.status_changed": "EventOrderStatusChanged",
+}
 
 
 def _make_receiver(**kwargs: object) -> OneCWebhookReceiver:
-    config = {"webhook_secret": SECRET, "replay_window_sec": 300}
-    config.update(kwargs)  # type: ignore[arg-type]
+    config: dict[str, object] = {"webhook_secret": SECRET, "replay_window_sec": 300}
+    config.update(kwargs)
     return OneCWebhookReceiver(config)
 
 
@@ -30,107 +48,120 @@ def _make_signature(body: bytes, timestamp: int | None = None) -> str:
     return f"t={t},v1={sig}"
 
 
+def _event(name: str) -> tuple[bytes, dict[str, str]]:
+    body = (EVENTS / f"{name}.json").read_bytes()
+    data = json.loads(body)
+    return body, {"X-Event-Id": data["event_id"], "X-Event-Type": data["event_type"]}
+
+
 class TestVerifySignature:
     def test_valid_signature_passes(self) -> None:
-        body = b'{"event_type": "catalog.updated", "event_id": "x"}'
-        sig = _make_signature(body)
-        receiver = _make_receiver()
-        receiver.verify_signature({"X-Signature": sig}, body)  # не должно бросать
+        body = b'{"event_type": "stock.updated"}'
+        _make_receiver().verify_signature({"X-Signature": _make_signature(body)}, body)
 
     def test_missing_header_raises(self) -> None:
-        receiver = _make_receiver()
         with pytest.raises(WebhookSignatureError, match="отсутствует"):
-            receiver.verify_signature({}, b"body")
+            _make_receiver().verify_signature({}, b"body")
 
     def test_wrong_hash_raises(self) -> None:
-        body = b'{"event_type": "catalog.updated"}'
         t = int(time.time())
-        receiver = _make_receiver()
         with pytest.raises(WebhookSignatureError, match="HMAC"):
-            receiver.verify_signature({"X-Signature": f"t={t},v1=badhash"}, body)
+            _make_receiver().verify_signature({"X-Signature": f"t={t},v1=badhash"}, b"{}")
 
-    def test_replay_attack_old_timestamp(self) -> None:
-        body = b'{"event_type": "catalog.updated"}'
-        # Подпись с timestamp 600 секунд назад (> 300s окно)
-        old_ts = int(time.time()) - 600
-        sig = _make_signature(body, timestamp=old_ts)
-        receiver = _make_receiver()
+    @pytest.mark.parametrize("shift", [-600, 600])
+    def test_outside_window(self, shift: int) -> None:
+        body = b"{}"
+        sig = _make_signature(body, timestamp=int(time.time()) + shift)
         with pytest.raises(WebhookSignatureError, match="Replay"):
-            receiver.verify_signature({"X-Signature": sig}, body)
-
-    def test_replay_attack_future_timestamp(self) -> None:
-        body = b'{"event_type": "catalog.updated"}'
-        future_ts = int(time.time()) + 600
-        sig = _make_signature(body, timestamp=future_ts)
-        receiver = _make_receiver()
-        with pytest.raises(WebhookSignatureError, match="Replay"):
-            receiver.verify_signature({"X-Signature": sig}, body)
+            _make_receiver().verify_signature({"X-Signature": sig}, body)
 
     def test_lowercase_header_key_works(self) -> None:
-        body = b'{"event_type": "stock.updated", "event_id": "y"}'
-        sig = _make_signature(body)
-        receiver = _make_receiver()
-        receiver.verify_signature({"x-signature": sig}, body)  # не должно бросать
+        body = b"{}"
+        _make_receiver().verify_signature({"x-signature": _make_signature(body)}, body)
+
+    def test_non_ascii_signature_is_401_not_500(self) -> None:
+        headers = {"X-Signature": f"t={int(time.time())},v1=ж"}
+        with pytest.raises(WebhookSignatureError, match="HMAC"):
+            _make_receiver().verify_signature(headers, b"{}")
 
     def test_invalid_timestamp_raises(self) -> None:
-        receiver = _make_receiver()
         with pytest.raises(WebhookSignatureError, match="целым"):
-            receiver.verify_signature({"X-Signature": "t=notanumber,v1=abc"}, b"body")
+            _make_receiver().verify_signature({"X-Signature": "t=notanumber,v1=abc"}, b"body")
+
+
+class TestSecret:
+    @pytest.mark.parametrize("secret", [None, "   ", "short"])
+    def test_bad_secret(self, secret: str | None) -> None:
+        with pytest.raises(ConfigurationError, match="webhook_secret"):
+            OneCWebhookReceiver({"webhook_secret": secret})
 
 
 class TestDeduplicate:
-    def test_first_event_returns_true(self) -> None:
-        redis = fakeredis.FakeRedis()
+    @pytest.mark.parametrize("redis_cls", [fakeredis.FakeRedis, fakeredis.FakeAsyncRedis])
+    async def test_first_then_duplicate(self, redis_cls: type) -> None:
+        redis = redis_cls()
         receiver = _make_receiver()
-        assert receiver.deduplicate("evt-unique-001", redis) is True
+        assert await receiver.claim("evt-1", redis) is True
+        assert await receiver.claim("evt-1", redis) is False
+        assert await receiver.claim("evt-2", redis) is True
 
-    def test_duplicate_event_returns_false(self) -> None:
-        redis = fakeredis.FakeRedis()
+    @pytest.mark.parametrize("redis_cls", [fakeredis.FakeRedis, fakeredis.FakeAsyncRedis])
+    async def test_release_lets_redelivery_through(self, redis_cls: type) -> None:
+        redis = redis_cls()
         receiver = _make_receiver()
-        receiver.deduplicate("evt-dup-001", redis)
-        assert receiver.deduplicate("evt-dup-001", redis) is False
+        assert await receiver.claim("evt-1", redis) is True
+        await receiver.release("evt-1", redis)  # обработка упала
+        assert await receiver.claim("evt-1", redis) is True
 
-    def test_different_events_both_new(self) -> None:
-        redis = fakeredis.FakeRedis()
-        receiver = _make_receiver()
-        assert receiver.deduplicate("evt-a", redis) is True
-        assert receiver.deduplicate("evt-b", redis) is True
+    async def test_empty_event_id(self) -> None:
+        with pytest.raises(ValueError):
+            await _make_receiver().claim("", fakeredis.FakeRedis())
 
 
 class TestParseEvent:
-    def test_parse_catalog_updated(self) -> None:
-        body = (FIXTURES / "catalog_updated.json").read_bytes()
-        receiver = _make_receiver()
-        event = receiver.parse_event(body)
-        assert event["event_type"] == "catalog.updated"
-        assert event["event_id"] == "evt-cat-0001"
+    @pytest.mark.parametrize(
+        ("name", "model"),
+        [
+            ("product_updated", ProductUpdated),
+            ("price_updated", PriceUpdated),
+            ("price_removed", PriceUpdated),
+            ("stock_updated", StockUpdated),
+            ("order_status_changed", OrderStatusChanged),
+        ],
+    )
+    def test_fixture_matches_contract_and_parses(self, name: str, model: type) -> None:
+        body, headers = _event(name)
+        data = json.loads(body)
+        assert_valid(SCHEMAS[data["event_type"]], data)
+        event = _make_receiver().parse_event(headers, body)
+        assert isinstance(event, model)
+        assert event.source.infobase_id == data["source"]["infobase_id"]
 
-    def test_parse_stock_updated(self) -> None:
-        body = (FIXTURES / "stock_updated.json").read_bytes()
-        receiver = _make_receiver()
-        event = receiver.parse_event(body)
-        assert event["event_type"] == "stock.updated"
+    def test_price_removed_is_none(self) -> None:
+        body, headers = _event("price_removed")
+        event = _make_receiver().parse_event(headers, body)
+        assert isinstance(event, PriceUpdated)
+        assert event.data.price is None
 
-    def test_parse_price_updated(self) -> None:
-        body = (FIXTURES / "price_updated.json").read_bytes()
-        receiver = _make_receiver()
-        event = receiver.parse_event(body)
-        assert event["event_type"] == "price.updated"
+    def test_header_id_mismatch(self) -> None:
+        body, headers = _event("stock_updated")
+        headers["X-Event-Id"] = "bbbbbbbb-0000-4000-8000-000000000000"
+        with pytest.raises(WebhookPayloadError, match="X-Event-Id"):
+            _make_receiver().parse_event(headers, body)
 
-    def test_parse_order_status_changed(self) -> None:
-        body = (FIXTURES / "order_status_changed.json").read_bytes()
-        receiver = _make_receiver()
-        event = receiver.parse_event(body)
-        assert event["event_type"] == "order.status.changed"
-        assert event["data"]["new_status"] == "Согласован"
+    def test_header_type_mismatch(self) -> None:
+        body, headers = _event("stock_updated")
+        headers["X-Event-Type"] = "price.updated"
+        with pytest.raises(WebhookPayloadError, match="X-Event-Type"):
+            _make_receiver().parse_event(headers, body)
 
-    def test_unsupported_event_type_raises(self) -> None:
-        body = json.dumps({"event_type": "unknown.event", "event_id": "x"}).encode()
-        receiver = _make_receiver()
-        with pytest.raises(ValueError, match="Неподдерживаемый"):
-            receiver.parse_event(body)
+    def test_unknown_event_type(self) -> None:
+        body, headers = _event("stock_updated")
+        data = json.loads(body)
+        data["event_type"] = "catalog.updated"
+        with pytest.raises(WebhookPayloadError, match="не по контракту"):
+            _make_receiver().parse_event(headers, json.dumps(data).encode())
 
-    def test_invalid_json_raises(self) -> None:
-        receiver = _make_receiver()
-        with pytest.raises(ValueError, match="JSON"):
-            receiver.parse_event(b"not json at all {{{")
+    def test_invalid_json(self) -> None:
+        with pytest.raises(WebhookPayloadError):
+            _make_receiver().parse_event({}, b"not json {{{")

@@ -1,14 +1,19 @@
-# Фрагмент preset.yaml — подключение коннектора 1С к Интелбит.Фловеон
-# Вставить в секцию connectors вашего preset.yaml
-
-connectors:
-  onec:
-    plugin: intelbit-floweon-connector-onec
-    version: ">=0.1.0"
-    config:
-      base_url: "http://1c-server.company.ru/UT11"
-      auth_type: basic
-      username: "floweon_user"
-      password: "${secrets.ONEC_PASSWORD}"
+# connectors/onec.yaml пресета Интелбит.Фловеон — коннектор 1С через интеграционный API.
+# Ядро находит плагин по type (entry point floweon.connectors), секреты подставляет из ${ENV}.
+connector:
+  id: "onec"
+  type: "intelbit.connector.onec"
+  capabilities: ["read", "write", "subscribe", "jwks"]  # jwks: ядро публикует GET /jwks/{preset}/{connector}
+  config:
+    api:
+      base_url: "${ONEC_API_URL}"  # https://1c.company.ru/UT11/hs/intelbit-1c-integration/v1
       timeout: 60
-      verify_ssl: true
+      client_cert_path: "/run/secrets/onec-client.crt"
+      client_key_path: "/run/secrets/onec-client.key"
+    auth:
+      issuer: "${FLOWEON_PUBLIC_URL}"
+      audience: "intelbit-1c-integration"
+      kid: "floweon-2026-12"
+      private_key_path: "/run/secrets/onec-jwt.pem"
+    webhooks:
+      webhook_secret: "${ONEC_WEBHOOK_SECRET}"

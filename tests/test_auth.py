@@ -1,71 +1,109 @@
-"""Тесты аутентификации: BasicAuth, OAuthClientCredentials."""
+"""JwtSigner: формат токена под проверку ядра 1С, JWKS, перевыпуск, fail-closed конфига."""
 
-import base64
-import time
+from __future__ import annotations
 
+from typing import Any
+
+import jwt
 import pytest
-from pytest_httpx import HTTPXMock
+from conftest import make_pem
 
-from intelbit_floweon_connector_onec.auth import BasicAuth, OAuthClientCredentials
-
-
-class TestBasicAuth:
-    @pytest.mark.asyncio
-    async def test_basic_auth_header_format(self) -> None:
-        auth = BasicAuth("admin", "secret123")
-        headers = await auth.get_headers()
-        assert "Authorization" in headers
-        assert headers["Authorization"].startswith("Basic ")
-
-    @pytest.mark.asyncio
-    async def test_basic_auth_credentials_encoded(self) -> None:
-        auth = BasicAuth("user1С", "пароль")
-        headers = await auth.get_headers()
-        token = headers["Authorization"].removeprefix("Basic ")
-        decoded = base64.b64decode(token).decode()
-        assert decoded == "user1С:пароль"
-
-    @pytest.mark.asyncio
-    async def test_basic_auth_empty_password(self) -> None:
-        auth = BasicAuth("admin", "")
-        headers = await auth.get_headers()
-        token = headers["Authorization"].removeprefix("Basic ")
-        decoded = base64.b64decode(token).decode()
-        assert decoded == "admin:"
+from intelbit_floweon_connector_onec import ConfigurationError, JwtSigner
 
 
-class TestOAuthClientCredentials:
-    @pytest.mark.asyncio
-    async def test_fetch_token_on_first_call(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(
-            url="https://auth.example.com/token",
-            json={"access_token": "tok-abc123", "expires_in": 3600},
+def _auth(config: dict[str, Any]) -> dict[str, Any]:
+    return dict(config["auth"])
+
+
+def _token(signer: JwtSigner) -> str:
+    return signer.get_headers()["Authorization"].removeprefix("Bearer ")
+
+
+class TestToken:
+    def test_header_as_core_expects(self, config: dict[str, Any]) -> None:
+        header = jwt.get_unverified_header(_token(JwtSigner(_auth(config))))
+        assert header == {"alg": "RS256", "typ": "at+jwt", "kid": "floweon-2026-12"}
+
+    def test_verifies_with_published_jwks(self, config: dict[str, Any]) -> None:
+        signer = JwtSigner(_auth(config))
+        (jwk,) = signer.jwks()["keys"]
+        claims = jwt.decode(
+            _token(signer),
+            jwt.PyJWK(jwk),
+            algorithms=["RS256"],
+            audience="intelbit-1c-integration",
+            issuer="https://floweon.test",
         )
-        auth = OAuthClientCredentials("client1", "secret1", "https://auth.example.com/token")
-        headers = await auth.get_headers()
-        assert headers["Authorization"] == "Bearer tok-abc123"
+        assert claims["scope"] == "integration.sync"
+        assert claims["exp"] - claims["iat"] == 300
+        assert claims["nbf"] == claims["iat"]
 
-    @pytest.mark.asyncio
-    async def test_token_cached_on_second_call(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(
-            url="https://auth.example.com/token",
-            json={"access_token": "tok-cached", "expires_in": 3600},
+    def test_jwks_fields_for_core(self, config: dict[str, Any]) -> None:
+        (jwk,) = JwtSigner(_auth(config)).jwks()["keys"]
+        assert (jwk["kty"], jwk["alg"], jwk["use"], jwk["kid"]) == (
+            "RSA",
+            "RS256",
+            "sig",
+            "floweon-2026-12",
         )
-        auth = OAuthClientCredentials("c", "s", "https://auth.example.com/token")
-        await auth.get_headers()
-        # Второй вызов не должен делать запрос (mock вернул бы ошибку если дёрнуть снова)
-        headers = await auth.get_headers()
-        assert headers["Authorization"] == "Bearer tok-cached"
+        assert "d" not in jwk, "в JWKS не должно быть закрытой части ключа"
 
-    @pytest.mark.asyncio
-    async def test_token_refreshed_when_expired(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(
-            url="https://auth.example.com/token",
-            json={"access_token": "tok-new", "expires_in": 3600},
-        )
-        auth = OAuthClientCredentials("c", "s", "https://auth.example.com/token")
-        # Имитируем истёкший токен
-        auth._access_token = "tok-old"
-        auth._expires_at = time.monotonic() - 1  # уже истёк
-        headers = await auth.get_headers()
-        assert headers["Authorization"] == "Bearer tok-new"
+    def test_token_cached_then_reissued(
+        self, config: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = [1_800_000_000]
+        monkeypatch.setattr("intelbit_floweon_connector_onec.auth.time.time", lambda: now[0])
+        signer = JwtSigner(_auth(config))
+        first = _token(signer)
+        now[0] += 200
+        assert _token(signer) == first
+        now[0] += 80  # до exp осталось 20 с — меньше запаса 30 с
+        assert _token(signer) != first
+
+
+class TestFailClosed:
+    @pytest.mark.parametrize("key", ["issuer", "audience", "kid"])
+    def test_required_keys(self, config: dict[str, Any], key: str) -> None:
+        auth = _auth(config)
+        auth[key] = " "
+        with pytest.raises(ConfigurationError, match=f"auth.{key}"):
+            JwtSigner(auth)
+
+    def test_no_private_key(self, config: dict[str, Any]) -> None:
+        auth = _auth(config)
+        del auth["private_key"]
+        with pytest.raises(ConfigurationError, match="private_key"):
+            JwtSigner(auth)
+
+    def test_garbage_key_does_not_leak(self, config: dict[str, Any]) -> None:
+        auth = _auth(config)
+        auth["private_key"] = "секретный-мусор"
+        with pytest.raises(ConfigurationError) as info:
+            JwtSigner(auth)
+        assert "секретный-мусор" not in str(info.value)
+
+    def test_short_key_rejected(self, config: dict[str, Any]) -> None:
+        auth = _auth(config)
+        auth["private_key"] = make_pem(1024)
+        with pytest.raises(ConfigurationError, match="1024"):
+            JwtSigner(auth)
+
+    def test_key_from_file(self, config: dict[str, Any], tmp_path: Any) -> None:
+        auth = _auth(config)
+        path = tmp_path / "key.pem"
+        path.write_text(auth.pop("private_key"))
+        auth["private_key_path"] = str(path)
+        assert JwtSigner(auth).jwks()["keys"]
+
+    def test_missing_key_file(self, config: dict[str, Any], tmp_path: Any) -> None:
+        auth = _auth(config)
+        del auth["private_key"]
+        auth["private_key_path"] = str(tmp_path / "нет.pem")
+        with pytest.raises(ConfigurationError, match="private_key_path"):
+            JwtSigner(auth)
+
+    def test_ttl_range(self, config: dict[str, Any]) -> None:
+        auth = _auth(config)
+        auth["token_ttl_sec"] = 86400
+        with pytest.raises(ConfigurationError, match="token_ttl_sec"):
+            JwtSigner(auth)

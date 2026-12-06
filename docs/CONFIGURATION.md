@@ -1,32 +1,54 @@
 # Конфигурация коннектора 1С
 
-## Параметры
+Конфиг — словарь из трёх секций. Незаданный обязательный ключ — `ConfigurationError` при создании коннектора
+(fail-closed); значения секретов в сообщения не попадают.
 
-| Параметр | Тип | Обязательный | Описание |
-|---|---|---|---|
-| `base_url` | string | да | URL базы 1С (`http://server/base`) |
-| `auth_type` | enum | да | `basic` / `oauth2` / `mtls` |
-| `username` | string | basic | Пользователь 1С |
-| `password` | string | basic | Пароль |
-| `token_url` | string | oauth2 | URL OAuth2 token endpoint |
-| `client_id` | string | oauth2 | Client ID |
-| `client_secret` | string | oauth2 | Client Secret |
-| `cert_path` | string | mtls | Путь к сертификату клиента |
-| `key_path` | string | mtls | Путь к приватному ключу |
-| `timeout` | int | нет | Таймаут HTTP (сек), default 30 |
-| `verify_ssl` | bool | нет | Проверка SSL, default true |
+## `api` — интеграционный API 1С
 
-## Пример конфига в preset.yaml
+| Ключ | Обязательный | Описание |
+|---|---|---|
+| `base_url` | да | Адрес публикации API в 1С, только `https://`, например `https://1c.company.ru/UT11/hs/intelbit-1c-integration/v1` |
+| `allow_insecure_http` | нет | Флаг: `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`; иное значение — `ConfigurationError`. `true` разрешает `http://` в `base_url` — только для стенда и мока: токен уходит открытым текстом. По умолчанию `false` |
+| `timeout` | нет | Таймаут HTTP, с; по умолчанию 30 |
+| `max_retry_after_sec` | нет | Наибольший `Retry-After`, который коннектор выжидает сам; больше — ошибка вызывающему. По умолчанию 30 |
+| `client_cert_path`, `client_key_path` | вместе | Клиентский сертификат и ключ mTLS (PEM). 1С сверяет отпечаток со списком зарегистрированных сертификатов |
+| `ca_bundle_path` | нет | CA для проверки сертификата 1С; без ключа — системные |
 
-```yaml
-connectors:
-  onec:
-    plugin: intelbit-floweon-connector-onec
-    version: ">=0.1.0"
-    config:
-      base_url: "http://1c-server.company.ru/UT11"
-      auth_type: basic
-      username: "floweon_user"
-      password: "${secrets.ONEC_PASSWORD}"
-      timeout: 60
+## `auth` — JWT, который подписывает коннектор
+
+| Ключ | Обязательный | Описание |
+|---|---|---|
+| `issuer` | да | `iss`; то же значение — в константе issuer интеграционного API в 1С |
+| `audience` | да | `aud`; то же — в константе audience в 1С |
+| `kid` | да | Идентификатор ключа; меняется при смене ключа |
+| `private_key` / `private_key_path` | одно из | Закрытый ключ RSA 2048–4096 бит, PEM без пароля |
+| `subject` | нет | `sub`; по умолчанию — `issuer` |
+| `token_ttl_sec` | нет | Срок токена, 60–3600 с; по умолчанию 300 |
+
+Открытый ключ среда Фловеона отдаёт по адресу, записанному в константу JWKS интеграционного API в 1С: тело ответа —
+`OneCConnector.jwks()` (ядро Фловеона публикует его, если в пресете у коннектора `capabilities` включает
+`jwks`). В 0.3.0 JWKS содержит один ключ, поэтому смена ключа идёт с перерывом: новые `kid` и ключ
+в `auth` — и до того, как 1С перечитает JWKS, её ответы — `401`. Смена без перерыва (два ключа в JWKS) — позже.
+
+## `webhooks` — приём событий 1С
+
+| Ключ | Обязательный | Описание |
+|---|---|---|
+| `enabled` | нет | По умолчанию `true`; значения — как у `api.allow_insecure_http` |
+| `webhook_secret` | при `enabled` | Секрет HMAC, не короче 16 символов; то же — в константе секрета приёмника Фловеона в 1С |
+| `replay_window_sec` | нет | Окно времени подписи, с; по умолчанию 300 |
+
+В ядре Фловеона повторы доставки отсекает само ядро по `idempotency_key` события (= `event_id`). Если коннектор
+вызывается из своего приложения, дедуп — через Redis (синхронный клиент или `redis.asyncio`):
+
+```python
+event = await connector.on_webhook(headers, body)  # 401 / 400 — исключения
+if await connector.webhooks.claim(event.event_id, redis):  # False — дубликат, ответить 2xx
+    try:
+        ...  # обработка
+    except Exception:
+        await connector.webhooks.release(event.event_id, redis)  # 1С повторит доставку
+        raise
 ```
+
+## Пример — [examples/preset-snippet.yaml](../examples/preset-snippet.yaml)

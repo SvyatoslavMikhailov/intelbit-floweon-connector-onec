@@ -7,8 +7,9 @@
 
 ## Связь с monorepo
 
-`intelbit-floweon-sdk` — публичный репозиторий `intelbit-floweon-sdk` (git-тег `v0.2.0`).
-Пока коннектор от SDK не зависит (миграция на `ConnectorPlugin` — отдельный промпт).
+`intelbit-floweon-sdk` — публичный репозиторий `intelbit-floweon-sdk` (git-тег `v0.3.1`).
+С 0.3.0 коннектор зависит от SDK (git-тег `v0.3.1`): `OneCPlugin` в `plugin.py` — `ConnectorPlugin`, entry point
+`intelbit.connector.onec`. Вызовы плагина идут параллельно в одном event loop — у каждого своя `session()`.
 
 ## Workflow
 
