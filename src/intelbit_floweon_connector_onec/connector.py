@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from intelbit_floweon_connector_onec.auth import JwtSigner
 from intelbit_floweon_connector_onec.client import IntegrationApiClient, dumps_body
-from intelbit_floweon_connector_onec.exceptions import OneCApiError
+from intelbit_floweon_connector_onec.exceptions import OneCApiError, config_flag
 from intelbit_floweon_connector_onec.models import (
     Counterparty,
     CounterpartyCreate,
@@ -97,7 +97,7 @@ class OneCConnector:
         self._api = IntegrationApiClient(config.get("api") or {}, self._signer, _transport)
         webhooks_config: dict[str, Any] = config.get("webhooks") or {}
         self._webhooks: OneCWebhookReceiver | None = None
-        if webhooks_config.get("enabled", True):
+        if config_flag(webhooks_config.get("enabled"), True):
             # Секрет проверяет сам OneCWebhookReceiver (непустой, ≥16 символов).
             self._webhooks = OneCWebhookReceiver(webhooks_config)
 

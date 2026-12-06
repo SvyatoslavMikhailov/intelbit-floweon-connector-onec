@@ -192,9 +192,17 @@ class TestConfig:
         with pytest.raises(ConfigurationError, match="https"):
             IntegrationApiClient({"base_url": url}, JwtSigner(config["auth"]))
 
-    def test_http_only_explicitly(self, config: dict[str, Any]) -> None:
-        api = {"base_url": "http://1c.test", "allow_insecure_http": True}
+    @pytest.mark.parametrize("flag", [True, "true", "1"])
+    def test_http_only_explicitly(self, config: dict[str, Any], flag: object) -> None:
+        api = {"base_url": "http://1c.test", "allow_insecure_http": flag}
         IntegrationApiClient(api, JwtSigner(config["auth"]))
+
+    @pytest.mark.parametrize("flag", ["false", "0", "", "no"])
+    def test_string_false_keeps_https_only(self, config: dict[str, Any], flag: str) -> None:
+        # В пресете флаг приходит строкой после ${ENV}: "false" — не разрешение.
+        api = {"base_url": "http://1c.test", "allow_insecure_http": flag}
+        with pytest.raises(ConfigurationError, match="https"):
+            IntegrationApiClient(api, JwtSigner(config["auth"]))
 
     def test_mtls_cert_loaded(self, config: dict[str, Any], tmp_path: Path) -> None:
         cert, key = _self_signed(tmp_path, config["auth"]["private_key"])

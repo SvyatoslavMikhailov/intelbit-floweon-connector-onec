@@ -21,7 +21,11 @@ from typing import Any
 import httpx
 
 from intelbit_floweon_connector_onec.auth import JwtSigner
-from intelbit_floweon_connector_onec.exceptions import ConfigurationError, OneCApiError
+from intelbit_floweon_connector_onec.exceptions import (
+    ConfigurationError,
+    OneCApiError,
+    config_flag,
+)
 
 _USER_AGENT = "intelbit-floweon-connector-onec/0.3.0"
 _MAX_ATTEMPTS = 5
@@ -62,7 +66,8 @@ class IntegrationApiClient:
         if not base_url:
             raise ConfigurationError("Не задан обязательный ключ api.base_url")
         scheme = httpx.URL(base_url).scheme
-        if scheme != "https" and not (scheme == "http" and config.get("allow_insecure_http")):
+        insecure_ok = config_flag(config.get("allow_insecure_http"), False)
+        if scheme != "https" and not (scheme == "http" and insecure_ok):
             # Токен по http уходит открытым текстом: http — только явно, для стенда и мока.
             raise ConfigurationError(
                 "api.base_url должен быть https:// (http — только с api.allow_insecure_http)"

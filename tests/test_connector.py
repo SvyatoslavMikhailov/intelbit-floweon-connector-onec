@@ -90,9 +90,10 @@ class TestConfig:
         with pytest.raises(ConfigurationError, match="webhook_secret"):
             OneCConnector(broken)
 
-    async def test_webhooks_disabled_rejects(self, config: dict[str, Any]) -> None:
+    @pytest.mark.parametrize("flag", [False, "false"])
+    async def test_webhooks_disabled_rejects(self, config: dict[str, Any], flag: object) -> None:
         cfg = copy.deepcopy(config)
-        cfg["webhooks"] = {"enabled": False}
+        cfg["webhooks"] = {"enabled": flag}
         with pytest.raises(WebhookSignatureError, match="выключен"):
             await OneCConnector(cfg).on_webhook({}, b"{}")
 

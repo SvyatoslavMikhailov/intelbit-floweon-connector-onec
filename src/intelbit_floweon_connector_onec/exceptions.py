@@ -5,6 +5,15 @@ from __future__ import annotations
 from typing import Any
 
 
+def config_flag(value: Any, default: bool) -> bool:
+    """Булево из конфига: после подстановки ``${ENV}`` в пресете значения приходят строками."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off")
+    return bool(value)
+
+
 class ConfigurationError(ValueError):
     """Конфигурация коннектора неполна или небезопасна (fail-closed при инициализации).
 
