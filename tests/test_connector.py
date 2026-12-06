@@ -1,152 +1,109 @@
-"""Тесты OneCConnector: end-to-end через моки клиентов."""
+"""OneCConnector: производные ключи идемпотентности, fail-closed конфига, модели тела."""
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import json
-import time
+import copy
 from decimal import Decimal
+from typing import Any
 
 import pytest
-from pytest_httpx import HTTPXMock
+from pydantic import ValidationError
 
-from intelbit_floweon_connector_onec.connector import OneCConnector
-from intelbit_floweon_connector_onec.models import OrderLine, SalesOrder
-from intelbit_floweon_connector_onec.webhooks import WebhookSignatureError
-
-SECRET = "test-webhook-secret-32-bytes-long"
-
-_CONFIG = {
-    "auth": {"type": "basic", "username": "admin", "password": "pass"},
-    "enterprise_data": {
-        "base_url": "https://1c.example.com",
-        "plan": "ОсновнойПланОбмена",
-        "node": "ЦентральныйУзел",
-    },
-    "http_service": {"base_url": "https://1c.example.com"},
-    "odata": {"base_url": "https://1c.example.com/odata/standard.odata"},
-    "webhooks": {"webhook_secret": SECRET, "replay_window_sec": 300},
-}
-
-_NOMENCLATURE_ODATA = {
-    "value": [
-        {"Ref_Key": "nom-001", "Code": "00001", "Description": "Ноутбук"},
-        {"Ref_Key": "nom-002", "Code": "00002", "Description": "Мышь"},
-    ]
-}
+from intelbit_floweon_connector_onec import (
+    ConfigurationError,
+    CounterpartyCreate,
+    ExternalRef,
+    Money,
+    OneCConnector,
+    OrderCreate,
+    OrderLineCreate,
+    TaxIdentity,
+    WebhookSignatureError,
+)
+from intelbit_floweon_connector_onec.connector import (
+    counterparty_idempotency_key,
+    order_idempotency_key,
+)
 
 
-def _make_sig(body: bytes) -> str:
-    t = int(time.time())
-    sig = hmac.new(SECRET.encode(), f"{t}.".encode() + body, hashlib.sha256).hexdigest()
-    return f"t={t},v1={sig}"
+def _order(deal: str = "1842", qty: str = "2") -> OrderCreate:
+    return OrderCreate(
+        organization_id="0a000000-0000-4000-8000-000000000001",
+        counterparty_id="0f000000-0000-4000-8000-000000000001",
+        currency="RUB",
+        external_ref=ExternalRef(system="bitrix24", id=deal),
+        lines=[
+            OrderLineCreate(
+                product_id="0e000000-0000-4000-8000-000000000001",
+                quantity=Decimal(qty),
+                unit_price=Money(amount="49990", currency="RUB"),
+            )
+        ],
+    )
 
 
-class TestConnectorReadCatalog:
-    @pytest.mark.asyncio
-    async def test_read_nomenclature_via_odata(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(json=_NOMENCLATURE_ODATA)
-        connector = OneCConnector(_CONFIG)
-        result = await connector.read_catalog("Номенклатура")
-        assert len(result) == 2
-        assert result[0]["Code"] == "00001"
-
-    @pytest.mark.asyncio
-    async def test_read_counterparty_via_odata(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(json={"value": [{"Ref_Key": "cp-001", "Description": "ООО Тест"}]})
-        connector = OneCConnector(_CONFIG)
-        result = await connector.read_catalog("Контрагент")
-        assert result[0]["Description"] == "ООО Тест"
-
-    @pytest.mark.asyncio
-    async def test_read_catalog_with_filter(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(json={"value": []})
-        connector = OneCConnector(_CONFIG)
-        await connector.read_catalog("Номенклатура", filter={"Code": "00001"})
-        request = httpx_mock.get_requests()[0]
-        assert "Code" in str(request.url)
+def _counterparty(name: str = "Кибертех", kpp: str = "770001001") -> CounterpartyCreate:
+    return CounterpartyCreate(
+        name=name,
+        legal_form="legal_entity",
+        tax_identity=TaxIdentity(country="RU", tax_id="7700000001", kpp=kpp),
+    )
 
 
-class TestConnectorCreateOrder:
-    @pytest.mark.asyncio
-    async def test_create_order_calls_http_service(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(json={"Ref_Key": "order-new-001", "Number": "Ш000001"})
-        connector = OneCConnector(_CONFIG)
-        order = SalesOrder(
-            guid="order-local-001",
-            number="Ш000001",
-            date="2026-05-28",
-            counterparty_guid="cp-guid-0001",
-            lines=[
-                OrderLine(
-                    line_number=1,
-                    nomenclature_guid="nom-guid-0001",
-                    quantity=Decimal("1"),
-                    price=Decimal("89990"),
-                    amount=Decimal("89990"),
-                )
-            ],
-        )
-        result = await connector.create_order(order)
-        assert result["Ref_Key"] == "order-new-001"
+class TestIdempotencyKeys:
+    def test_order_key_stable(self) -> None:
+        assert order_idempotency_key(_order()) == order_idempotency_key(_order())
 
-    @pytest.mark.asyncio
-    async def test_create_order_uses_post(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(json={"Ref_Key": "x"})
-        connector = OneCConnector(_CONFIG)
-        order = SalesOrder(
-            guid="o",
-            number="1",
-            date="2026-05-28",
-            counterparty_guid="cp",
-        )
-        await connector.create_order(order)
-        request = httpx_mock.get_requests()[0]
-        assert request.method == "POST"
+    def test_order_key_changes_with_deal_and_body(self) -> None:
+        base = order_idempotency_key(_order())
+        assert base != order_idempotency_key(_order(deal="1843"))
+        assert base != order_idempotency_key(_order(qty="3"))
+
+    def test_order_key_fixed_value(self) -> None:
+        # Значение закреплено: смена пространства имён UUID v5 или сериализации тела сломала бы
+        # повторы операций, начатых до обновления коннектора.
+        assert order_idempotency_key(_order()) == "348f5d67-ccef-562a-9957-817c8a0ff453"
+
+    def test_counterparty_key_changes_with_kpp_and_body(self) -> None:
+        base = counterparty_idempotency_key(_counterparty())
+        assert base == counterparty_idempotency_key(_counterparty())
+        assert base != counterparty_idempotency_key(_counterparty(kpp="770002001"))
+        assert base != counterparty_idempotency_key(_counterparty(name="Кибертех-2"))
 
 
-class TestConnectorUpdateBatch:
-    @pytest.mark.asyncio
-    async def test_update_stocks_returns_message_id(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(status_code=200)
-        connector = OneCConnector(_CONFIG)
-        result = await connector.update_stocks(
-            [{"nomenclature_key": "nom-001", "warehouse_key": "wh-001", "quantity": 10}]
-        )
-        assert "message_id" in result
-        assert result["count"] == 1
+class TestConfig:
+    def test_full_config_ok(self, config: dict[str, Any]) -> None:
+        assert OneCConnector(config).jwks()["keys"]
 
-    @pytest.mark.asyncio
-    async def test_update_prices_returns_message_id(self, httpx_mock: HTTPXMock) -> None:
-        httpx_mock.add_response(status_code=200)
-        connector = OneCConnector(_CONFIG)
-        result = await connector.update_prices(
-            [{"nomenclature_key": "nom-001", "price": "89990.00"}]
-        )
-        assert "message_id" in result
-        assert result["count"] == 1
+    @pytest.mark.parametrize("section", ["api", "auth"])
+    def test_section_required(self, config: dict[str, Any], section: str) -> None:
+        broken = copy.deepcopy(config)
+        del broken[section]
+        with pytest.raises(ConfigurationError):
+            OneCConnector(broken)
+
+    def test_webhooks_secret_required(self, config: dict[str, Any]) -> None:
+        broken = copy.deepcopy(config)
+        broken["webhooks"] = {}
+        with pytest.raises(ConfigurationError, match="webhook_secret"):
+            OneCConnector(broken)
+
+    async def test_webhooks_disabled_rejects(self, config: dict[str, Any]) -> None:
+        cfg = copy.deepcopy(config)
+        cfg["webhooks"] = {"enabled": False}
+        with pytest.raises(WebhookSignatureError, match="выключен"):
+            await OneCConnector(cfg).on_webhook({}, b"{}")
 
 
-class TestConnectorOnWebhook:
-    @pytest.mark.asyncio
-    async def test_on_webhook_valid_signature(self) -> None:
-        body = json.dumps(
-            {"event_type": "catalog.updated", "event_id": "evt-001", "data": {}}
-        ).encode()
-        sig = _make_sig(body)
-        connector = OneCConnector(_CONFIG)
-        event = await connector.on_webhook({"X-Signature": sig}, body)
-        assert event["event_type"] == "catalog.updated"
+class TestMoney:
+    def test_from_decimal(self) -> None:
+        assert Money.from_decimal(Decimal("499.90"), "RUB").amount == "49990"
+        assert Money(amount="-150", currency="RUB").to_decimal() == Decimal("-1.50")
 
-    @pytest.mark.asyncio
-    async def test_on_webhook_invalid_signature_raises(self) -> None:
-        body = b'{"event_type": "catalog.updated", "event_id": "x"}'
-        connector = OneCConnector(_CONFIG)
-        with pytest.raises(WebhookSignatureError):
-            await connector.on_webhook({"X-Signature": "t=123,v1=badhash"}, body)
+    def test_no_silent_rounding(self) -> None:
+        with pytest.raises(ValueError, match="минорные"):
+            Money.from_decimal(Decimal("0.001"), "RUB")
 
-    @pytest.mark.asyncio
-    async def test_config_stored(self) -> None:
-        connector = OneCConnector(_CONFIG)
-        assert connector.config["auth"]["username"] == "admin"
+    def test_amount_pattern(self) -> None:
+        with pytest.raises(ValidationError):
+            Money(amount="1.5", currency="RUB")

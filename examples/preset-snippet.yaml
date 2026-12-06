@@ -4,11 +4,17 @@
 connectors:
   onec:
     plugin: intelbit-floweon-connector-onec
-    version: ">=0.1.0"
+    version: ">=0.3.0"
     config:
-      base_url: "http://1c-server.company.ru/UT11"
-      auth_type: basic
-      username: "floweon_user"
-      password: "${secrets.ONEC_PASSWORD}"
-      timeout: 60
-      verify_ssl: true
+      api:
+        base_url: "https://1c.company.ru/UT11/hs/intelbit-1c-integration/v1"
+        timeout: 60
+        client_cert_path: "/run/secrets/onec-client.crt"
+        client_key_path: "/run/secrets/onec-client.key"
+      auth:
+        issuer: "https://floweon.company.ru"
+        audience: "intelbit-1c-integration"
+        kid: "floweon-2026-12"
+        private_key_path: "/run/secrets/onec-jwt.pem"
+      webhooks:
+        webhook_secret: "${secrets.ONEC_WEBHOOK_SECRET}"

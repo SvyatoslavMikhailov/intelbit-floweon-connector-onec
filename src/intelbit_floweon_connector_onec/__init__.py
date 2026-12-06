@@ -1,21 +1,37 @@
 """Коннектор 1С (УТ 11.5, КА 2.5, ERP 2.5) для Интелбит.Фловеон."""
 
+from intelbit_floweon_connector_onec.auth import JwtSigner
 from intelbit_floweon_connector_onec.connector import OneCConnector
-from intelbit_floweon_connector_onec.exceptions import ConfigurationError
+from intelbit_floweon_connector_onec.exceptions import ConfigurationError, OneCApiError
 from intelbit_floweon_connector_onec.models import (
     Counterparty,
-    NomenclatureItem,
-    SalesOrder,
-    Warehouse,
+    CounterpartyCreate,
+    ExternalRef,
+    Money,
+    Order,
+    OrderCreate,
+    OrderLineCreate,
+    Product,
+    TaxIdentity,
 )
+from intelbit_floweon_connector_onec.webhooks import WebhookPayloadError, WebhookSignatureError
 
-__version__ = "0.0.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "ConfigurationError",
     "Counterparty",
-    "NomenclatureItem",
+    "CounterpartyCreate",
+    "ExternalRef",
+    "JwtSigner",
+    "Money",
+    "OneCApiError",
     "OneCConnector",
-    "SalesOrder",
-    "Warehouse",
+    "Order",
+    "OrderCreate",
+    "OrderLineCreate",
+    "Product",
+    "TaxIdentity",
+    "WebhookPayloadError",
+    "WebhookSignatureError",
 ]
