@@ -66,7 +66,9 @@ class IntegrationApiClient:
         if not base_url:
             raise ConfigurationError("Не задан обязательный ключ api.base_url")
         scheme = httpx.URL(base_url).scheme
-        insecure_ok = config_flag(config.get("allow_insecure_http"), False)
+        insecure_ok = config_flag(
+            config.get("allow_insecure_http"), False, "api.allow_insecure_http"
+        )
         if scheme != "https" and not (scheme == "http" and insecure_ok):
             # Токен по http уходит открытым текстом: http — только явно, для стенда и мока.
             raise ConfigurationError(

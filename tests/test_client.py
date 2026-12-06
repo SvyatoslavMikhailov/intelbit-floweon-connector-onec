@@ -204,6 +204,13 @@ class TestConfig:
         with pytest.raises(ConfigurationError, match="https"):
             IntegrationApiClient(api, JwtSigner(config["auth"]))
 
+    @pytest.mark.parametrize("flag", ["нет", "fasle", "disabled", "2"])
+    def test_unknown_flag_rejected(self, config: dict[str, Any], flag: str) -> None:
+        # Опечатка не должна молча открыть http.
+        api = {"base_url": "http://1c.test", "allow_insecure_http": flag}
+        with pytest.raises(ConfigurationError, match="allow_insecure_http"):
+            IntegrationApiClient(api, JwtSigner(config["auth"]))
+
     def test_mtls_cert_loaded(self, config: dict[str, Any], tmp_path: Path) -> None:
         cert, key = _self_signed(tmp_path, config["auth"]["private_key"])
         api = {**config["api"], "client_cert_path": cert, "client_key_path": key}

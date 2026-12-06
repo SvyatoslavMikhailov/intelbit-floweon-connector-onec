@@ -14,6 +14,7 @@ ADR-006: соединения между вызовами не держим. Plu
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, TypeVar
 
@@ -63,6 +64,9 @@ WRITE_ENTITIES = frozenset({"counterparty", "order"})
 
 _T = TypeVar("_T")
 
+# Форма типа события по контракту (``product.updated``): только такое может быть «новым типом».
+_EVENT_TYPE_RE = re.compile(r"[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*")
+
 
 def event_name(event_type: str) -> str:
     """Имя события для ядра — ``product_updated``: точка недопустима в routing key."""
@@ -80,6 +84,19 @@ def _ids(params: dict[str, Any], key: str) -> list[str]:
     if isinstance(value, str):
         return [v for v in value.split(",") if v]
     return [str(v) for v in value]
+
+
+def _limit(params: dict[str, Any]) -> int:
+    """``limit`` из параметров шага: число или строка с числом; диапазон проверит коннектор."""
+    value = params.get("limit")
+    if value is None or value == "":
+        return 100
+    if isinstance(value, bool):
+        raise ValueError(f"limit: ожидается целое число, получено {value!r}")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"limit: ожидается целое число, получено {value!r}") from None
 
 
 async def _collect(items: AsyncIterator[BaseModel]) -> list[dict[str, Any]]:
@@ -147,7 +164,11 @@ class OneCPlugin(ConnectorPlugin):
             raise WebhookSignatureError("Приём webhook выключен (webhooks.enabled=false)")
         webhooks.verify_signature(headers, body)
         event_type = _peek_event_type(body)
-        if event_type is not None and event_type not in SUPPORTED_EVENTS:
+        if (
+            event_type is not None
+            and _EVENT_TYPE_RE.fullmatch(event_type)
+            and event_type not in SUPPORTED_EVENTS
+        ):
             return {"ignored": True, "event": event_name(event_type)}
         event = webhooks.parse_event(headers, body)
         return _canonical(event)
@@ -161,7 +182,6 @@ class OneCPlugin(ConnectorPlugin):
 
 async def _read(c: OneCConnector, entity: str, params: dict[str, Any]) -> list[dict[str, Any]]:
     entity_id = params.get("id")
-    limit = int(params.get("limit", 100))
     if entity == "organization":
         return [_dump(o) for o in await c.list_organizations()]
     if entity == "warehouse":
@@ -176,30 +196,31 @@ async def _read(c: OneCConnector, entity: str, params: dict[str, Any]) -> list[d
                 {k: params[k] for k in ("country", "tax_id", "kpp") if params.get(k)}
             )
             return [_dump(x) for x in await c.find_counterparties(tax)]
-        return await _collect(c.iter_counterparties(limit))
+        return await _collect(c.iter_counterparties(_limit(params)))
     if entity == "product":
         if entity_id is not None:
             return [_dump(await c.get_product(str(entity_id)))]
         ids = _ids(params, "ids")
         if ids:
             return [_dump(p) for p in await c.get_products(ids)]
-        return await _collect(c.iter_products(limit))
+        return await _collect(c.iter_products(_limit(params)))
     if entity == "price":
         return await _collect(
             c.iter_prices(
-                str(params.get("price_type_id") or ""), _ids(params, "product_ids"), limit
+                str(params.get("price_type_id") or ""), _ids(params, "product_ids"), _limit(params)
             )
         )
     if entity == "stock":
         return await _collect(
-            c.iter_stock(_ids(params, "product_ids"), _ids(params, "warehouse_ids"), limit)
+            c.iter_stock(_ids(params, "product_ids"), _ids(params, "warehouse_ids"), _limit(params))
         )
     if entity == "order":
         if entity_id is not None:
             return [_dump(await c.get_order(str(entity_id)))]
-        ref = ExternalRef.model_validate(
-            {"system": params.get("external_system"), "id": params.get("external_id")}
-        )
+        system, external_id = params.get("external_system"), params.get("external_id")
+        if not system or not external_id:
+            raise ValueError("read order: нужен id или пара external_system + external_id")
+        ref = ExternalRef.model_validate({"system": system, "id": external_id})
         return [_dump(o) for o in await c.find_orders(ref)]
     if entity == "jwks":
         return [c.jwks()]

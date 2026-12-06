@@ -25,6 +25,10 @@
 - Плагин ядра Фловеона: `OneCPlugin` (`ConnectorPlugin` из floweon-sdk v0.3.1), entry point
   `intelbit.connector.onec`; read/write по сущностям контракта, `jwks` для публикации ключа, события —
   `product_updated` и т. д. с `idempotency_key = event_id`. `OneCApiError.status_code` — для разбора ошибок SDK.
+- Проверки входа: флаги конфига (`allow_insecure_http`, `webhooks.enabled`) принимают только `true`/`false`,
+  `1`/`0`, `yes`/`no`, `on`/`off`, иное — `ConfigurationError`; `limit` выгрузок — целое 1…500 (`ValueError`);
+  событие с типом не по форме контракта отклоняется (400), а не игнорируется; `read order` требует `id` или
+  `external_system` + `external_id`.
 - Мок 1С и контрактные тесты сверяют запросы и ответы со схемами контракта.
 - Зависимости: добавлены `pyjwt[crypto]` и `intelbit-floweon-sdk`; удалены `pyyaml`, `lxml`, `tenacity`, `python-dateutil`.
 

@@ -95,6 +95,15 @@ class TestSubscribe:
         unsigned = {"headers": {}, "body_b64": base64.b64encode(body).decode()}
         assert (await PluginEntrypoint(TARGET, config).subscribe(unsigned))["status"] == 401
 
+    @pytest.mark.parametrize("event_type", ["", " ", "PRODUCT", "product."])
+    async def test_malformed_type_not_ignored(
+        self, config: dict[str, Any], event_type: str
+    ) -> None:
+        # Тип не по форме контракта — ошибка события (400), а не «новый тип» с ответом 200.
+        body = json.dumps({"event_id": "x", "event_type": event_type}).encode()
+        result = await PluginEntrypoint(TARGET, config).subscribe(_signed(body))
+        assert (result["accepted"], result["status"]) == (False, 400)
+
     async def test_webhooks_disabled(self, config: dict[str, Any]) -> None:
         cfg = copy.deepcopy(config)
         cfg["webhooks"] = {"enabled": False}
@@ -133,6 +142,28 @@ class TestErrorsAsData:
         )
         assert result["_error"]["transient"] is False
         assert "write_not_allowed" in result["_error"]["message"]
+
+    @pytest.mark.parametrize("limit", ["abc", 0, 501, True, "1.5"])
+    async def test_bad_limit(self, config: dict[str, Any], limit: Any) -> None:
+        params = {"limit": limit}
+        result = await PluginEntrypoint(TARGET, config).read(
+            {"_entity": "product", "_params": params}
+        )
+        assert result["_error"]["type"] == "ValueError"
+        assert "limit" in result["_error"]["message"]
+
+    async def test_limit_ignored_for_reference(
+        self, config: dict[str, Any], httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(json={"items": []})
+        entry = PluginEntrypoint(TARGET, config)
+        result = await entry.read({"_entity": "warehouse", "_params": {"limit": "abc"}})
+        assert result == {"items": []}
+
+    async def test_order_needs_id_or_ref(self, config: dict[str, Any]) -> None:
+        result = await PluginEntrypoint(TARGET, config).read({"_entity": "order", "_params": {}})
+        assert result["_error"]["type"] == "ValueError"
+        assert "external_system" in result["_error"]["message"]
 
     async def test_unknown_entity(self, config: dict[str, Any]) -> None:
         result = await PluginEntrypoint(TARGET, config).read({"_entity": "invoice"})

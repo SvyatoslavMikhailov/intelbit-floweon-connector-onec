@@ -3,7 +3,7 @@
 connector:
   id: "onec"
   type: "intelbit.connector.onec"
-  capabilities: ["read", "write", "subscribe"]
+  capabilities: ["read", "write", "subscribe", "jwks"]  # jwks: ядро публикует GET /jwks/{preset}/{connector}
   config:
     api:
       base_url: "${ONEC_API_URL}"  # https://1c.company.ru/UT11/hs/intelbit-1c-integration/v1

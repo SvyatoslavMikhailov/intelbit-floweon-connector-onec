@@ -4,14 +4,26 @@ from __future__ import annotations
 
 from typing import Any
 
+_TRUE = frozenset({"1", "true", "yes", "on"})
+_FALSE = frozenset({"0", "false", "no", "off"})
 
-def config_flag(value: Any, default: bool) -> bool:
-    """Булево из конфига: после подстановки ``${ENV}`` в пресете значения приходят строками."""
+
+def config_flag(value: Any, default: bool, name: str = "флаг") -> bool:
+    """Булево из конфига: после подстановки ``${ENV}`` в пресете значения приходят строками.
+
+    Незнакомая строка (опечатка, «нет») — ``ConfigurationError``: молча считать её истиной
+    небезопасно (``allow_insecure_http``), ложью — тоже (``webhooks.enabled``).
+    """
     if value is None or value == "":
         return default
-    if isinstance(value, str):
-        return value.strip().lower() not in ("0", "false", "no", "off")
-    return bool(value)
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in _TRUE:
+        return True
+    if text in _FALSE:
+        return False
+    raise ConfigurationError(f"{name}: ожидается true/false, получено {value!r}")
 
 
 class ConfigurationError(ValueError):

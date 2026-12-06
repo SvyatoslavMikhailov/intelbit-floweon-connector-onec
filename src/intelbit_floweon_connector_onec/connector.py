@@ -78,6 +78,16 @@ def _uuid(value: str, name: str) -> str:
     return value
 
 
+MAX_PAGE_LIMIT = 500
+
+
+def _limit(limit: int) -> int:
+    """Размер страницы по контракту: 1…500."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_PAGE_LIMIT:
+        raise ValueError(f"limit: ожидается целое 1…{MAX_PAGE_LIMIT}, получено {limit!r}")
+    return limit
+
+
 def _csv(ids: Sequence[str], name: str) -> str:
     if len(ids) > 200:
         raise ValueError(f"Не больше 200 идентификаторов за запрос, передано {len(ids)}")
@@ -97,7 +107,7 @@ class OneCConnector:
         self._api = IntegrationApiClient(config.get("api") or {}, self._signer, _transport)
         webhooks_config: dict[str, Any] = config.get("webhooks") or {}
         self._webhooks: OneCWebhookReceiver | None = None
-        if config_flag(webhooks_config.get("enabled"), True):
+        if config_flag(webhooks_config.get("enabled"), True, "webhooks.enabled"):
             # Секрет проверяет сам OneCWebhookReceiver (непустой, ≥16 символов).
             self._webhooks = OneCWebhookReceiver(webhooks_config)
 
@@ -143,7 +153,7 @@ class OneCConnector:
     # --- Поток K: контрагенты ----------------------------------------------------------
 
     def iter_counterparties(self, limit: int = 100) -> AsyncIterator[Counterparty]:
-        return self._pages("/counterparties", Counterparty, {}, limit)
+        return self._pages("/counterparties", Counterparty, {}, _limit(limit))
 
     async def find_counterparties(self, tax: TaxIdentity) -> list[Counterparty]:
         params = {"country": tax.country, "tax_id": tax.tax_id}
@@ -169,7 +179,7 @@ class OneCConnector:
 
     def iter_products(self, limit: int = 100) -> AsyncIterator[Product]:
         """Полная выгрузка по курсору — первичная загрузка и сверка после потерянных событий."""
-        return self._pages("/products", Product, {}, limit)
+        return self._pages("/products", Product, {}, _limit(limit))
 
     async def get_products(self, ids: Sequence[str]) -> list[Product]:
         if not ids:
@@ -187,7 +197,7 @@ class OneCConnector:
         params = {"price_type_id": _uuid(price_type_id, "price_type_id")}
         if product_ids:
             params["product_ids"] = _csv(product_ids, "product_ids")
-        return self._pages("/prices", PriceRow, params, limit)
+        return self._pages("/prices", PriceRow, params, _limit(limit))
 
     # --- Поток O: остатки --------------------------------------------------------------
 
@@ -202,7 +212,7 @@ class OneCConnector:
             params["product_ids"] = _csv(product_ids, "product_ids")
         if warehouse_ids:
             params["warehouse_ids"] = _csv(warehouse_ids, "warehouse_ids")
-        return self._pages("/stock", StockRow, params, limit)
+        return self._pages("/stock", StockRow, params, _limit(limit))
 
     # --- Поток Z: заказ клиента --------------------------------------------------------
 
