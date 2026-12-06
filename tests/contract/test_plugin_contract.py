@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import httpx
@@ -95,10 +96,57 @@ async def test_jwks_entity_verifies_token(plugin: OneCPlugin) -> None:
     assert claims["scope"] == "integration.sync"
 
 
-async def test_pool_closed_after_each_call(plugin: OneCPlugin) -> None:
-    # ADR-006 и новый event loop на вызов в PluginRunner: пул не переживает вызов.
-    await plugin.read("warehouse", {})
-    assert plugin._connector._api._client is None
+class _SlowPages(httpx.AsyncBaseTransport):
+    """Мок с задержкой страниц выгрузки: параллельный короткий вызов успевает закончиться."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+        self.shared_pool_seen = False
+        self.plugin: OneCPlugin | None = None
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("limit") == "1":
+            await asyncio.sleep(0.05)
+        # Вызов плагина идёт через свою сессию: общий пул коннектора не создаётся вовсе.
+        if self.plugin is not None and self.plugin._connector._api._client is not None:
+            self.shared_pool_seen = True
+        return await self._inner.handle_async_request(request)
+
+
+async def test_parallel_calls_do_not_share_pool(config: dict[str, Any]) -> None:
+    # SDK 0.3: несколько вызовов плагина параллельно в одном event loop. Если бы они делили
+    # пул, короткий вызов закрыл бы его под идущей выгрузкой соседнего.
+    config["api"].update(base_url="http://1c.test", allow_insecure_http=True)
+    app = create_app(OneCConnector(config).jwks())
+    transport = _SlowPages(httpx.ASGITransport(app=app))
+    plugin = OneCPlugin(config, _transport=transport)
+    transport.plugin = plugin
+    products, warehouses = await asyncio.gather(
+        plugin.read("product", {"limit": 1}), plugin.read("warehouse", {})
+    )
+    assert [p["id"] for p in products] == PRODUCTS
+    assert warehouses[0]["id"] == WAREHOUSE
+    assert not transport.shared_pool_seen
+
+
+async def test_sessions_are_independent(config: dict[str, Any]) -> None:
+    config["api"].update(base_url="http://1c.test", allow_insecure_http=True)
+    app = create_app(OneCConnector(config).jwks())
+    connector = OneCConnector(config, _transport=httpx.ASGITransport(app=app))
+    async with connector.session() as a, connector.session() as b:
+        await a.list_warehouses()
+        await b.list_warehouses()
+        assert a._api._client is not None and b._api._client is not None
+        assert a._api._client is not b._api._client
+        await a._api.aclose()
+        assert not b._api._client.is_closed
+        assert await b.list_warehouses()
+    assert b._api._client is None and connector._api._client is None
+
+
+def test_calls_from_different_event_loops(plugin: OneCPlugin) -> None:
+    # Пул не переживает вызов: следующий вызов в другом loop не наследует чужие соединения.
+    assert asyncio.run(plugin.read("warehouse", {}))[0]["id"] == WAREHOUSE
+    assert asyncio.run(plugin.read("product", {"id": PRODUCTS[0]}))[0]["id"] == PRODUCTS[0]
     with pytest.raises(OneCApiError):
-        await plugin.read("product", {"id": "0e000000-0000-4000-8000-0000000000ff"})
-    assert plugin._connector._api._client is None
+        asyncio.run(plugin.read("product", {"id": "0e000000-0000-4000-8000-0000000000ff"}))

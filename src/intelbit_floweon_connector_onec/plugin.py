@@ -3,9 +3,10 @@
 Ядро запускает плагин в отдельном процессе и вызывает ``read`` / ``write`` / ``subscribe``.
 Плагин — тонкий слой над ``OneCConnector``: сущности ниже — те же операции интеграционного API.
 
-ADR-006: соединения между вызовами не держим. PluginRunner к тому же открывает новый event loop
-на каждый вызов, а пул ``httpx.AsyncClient`` привязан к своему loop, поэтому после каждого
-``read`` / ``write`` пул закрывается. Внутри одного вызова (выгрузка по курсору) он общий.
+ADR-006: соединения между вызовами не держим. PluginRunner (SDK 0.3) выполняет до нескольких
+вызовов параллельно в одном event loop, поэтому у каждого ``read`` / ``write`` своя сессия
+(``OneCConnector.session``): свой пул, закрывается в конце вызова и не обрывает соседний.
+Внутри вызова (выгрузка по курсору) пул общий.
 
 Дедуп событий — в ядре по ``idempotency_key`` (= ``event_id`` из тела под подписью).
 """
@@ -130,10 +131,10 @@ class OneCPlugin(ConnectorPlugin):
     # --- read / write (ConnectorPlugin) ---------------------------------- #
 
     async def read(self, entity: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        return await self._call(lambda: self._read(entity, params or {}))
+        return await self._call(lambda c: _read(c, entity, params or {}))
 
     async def write(self, entity: str, data: dict[str, Any]) -> dict[str, Any]:
-        return await self._call(lambda: self._write(entity, dict(data or {})))
+        return await self._call(lambda c: _write(c, entity, dict(data or {})))
 
     async def subscribe(self, headers: dict[str, str], body: bytes) -> dict[str, Any]:
         """Входящее событие 1С → каноническое событие ядра.
@@ -153,71 +154,68 @@ class OneCPlugin(ConnectorPlugin):
 
     # --- реализация ------------------------------------------------------ #
 
-    async def _call(self, operation: Callable[[], Awaitable[_T]]) -> _T:
-        try:
-            return await operation()
-        finally:
-            await self._connector.aclose()
+    async def _call(self, operation: Callable[[OneCConnector], Awaitable[_T]]) -> _T:
+        async with self._connector.session() as connector:
+            return await operation(connector)
 
-    async def _read(self, entity: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        c = self._connector
-        entity_id = params.get("id")
-        limit = int(params.get("limit", 100))
-        if entity == "organization":
-            return [_dump(o) for o in await c.list_organizations()]
-        if entity == "warehouse":
-            return [_dump(w) for w in await c.list_warehouses()]
-        if entity == "price_type":
-            return [_dump(p) for p in await c.list_price_types()]
-        if entity == "counterparty":
-            if entity_id is not None:
-                return [_dump(await c.get_counterparty(str(entity_id)))]
-            if params.get("tax_id"):
-                tax = TaxIdentity.model_validate(
-                    {k: params[k] for k in ("country", "tax_id", "kpp") if params.get(k)}
-                )
-                return [_dump(x) for x in await c.find_counterparties(tax)]
-            return await _collect(c.iter_counterparties(limit))
-        if entity == "product":
-            if entity_id is not None:
-                return [_dump(await c.get_product(str(entity_id)))]
-            ids = _ids(params, "ids")
-            if ids:
-                return [_dump(p) for p in await c.get_products(ids)]
-            return await _collect(c.iter_products(limit))
-        if entity == "price":
-            return await _collect(
-                c.iter_prices(
-                    str(params.get("price_type_id") or ""), _ids(params, "product_ids"), limit
-                )
-            )
-        if entity == "stock":
-            return await _collect(
-                c.iter_stock(_ids(params, "product_ids"), _ids(params, "warehouse_ids"), limit)
-            )
-        if entity == "order":
-            if entity_id is not None:
-                return [_dump(await c.get_order(str(entity_id)))]
-            ref = ExternalRef.model_validate(
-                {"system": params.get("external_system"), "id": params.get("external_id")}
-            )
-            return [_dump(o) for o in await c.find_orders(ref)]
-        if entity == "jwks":
-            return [c.jwks()]
-        raise ValueError(f"Неизвестная сущность для read: {entity!r}")
 
-    async def _write(self, entity: str, data: dict[str, Any]) -> dict[str, Any]:
-        key = data.pop("idempotency_key", None)
-        key = str(key) if key else None
-        if entity == "counterparty":
-            result = await self._connector.find_or_create_counterparty(
-                CounterpartyCreate.model_validate(data), key
+async def _read(c: OneCConnector, entity: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    entity_id = params.get("id")
+    limit = int(params.get("limit", 100))
+    if entity == "organization":
+        return [_dump(o) for o in await c.list_organizations()]
+    if entity == "warehouse":
+        return [_dump(w) for w in await c.list_warehouses()]
+    if entity == "price_type":
+        return [_dump(p) for p in await c.list_price_types()]
+    if entity == "counterparty":
+        if entity_id is not None:
+            return [_dump(await c.get_counterparty(str(entity_id)))]
+        if params.get("tax_id"):
+            tax = TaxIdentity.model_validate(
+                {k: params[k] for k in ("country", "tax_id", "kpp") if params.get(k)}
             )
-            return _dump(result)
-        if entity == "order":
-            created = await self._connector.create_order(OrderCreate.model_validate(data), key)
-            return _dump(created)
-        raise ValueError(f"Неизвестная сущность для write: {entity!r}")
+            return [_dump(x) for x in await c.find_counterparties(tax)]
+        return await _collect(c.iter_counterparties(limit))
+    if entity == "product":
+        if entity_id is not None:
+            return [_dump(await c.get_product(str(entity_id)))]
+        ids = _ids(params, "ids")
+        if ids:
+            return [_dump(p) for p in await c.get_products(ids)]
+        return await _collect(c.iter_products(limit))
+    if entity == "price":
+        return await _collect(
+            c.iter_prices(
+                str(params.get("price_type_id") or ""), _ids(params, "product_ids"), limit
+            )
+        )
+    if entity == "stock":
+        return await _collect(
+            c.iter_stock(_ids(params, "product_ids"), _ids(params, "warehouse_ids"), limit)
+        )
+    if entity == "order":
+        if entity_id is not None:
+            return [_dump(await c.get_order(str(entity_id)))]
+        ref = ExternalRef.model_validate(
+            {"system": params.get("external_system"), "id": params.get("external_id")}
+        )
+        return [_dump(o) for o in await c.find_orders(ref)]
+    if entity == "jwks":
+        return [c.jwks()]
+    raise ValueError(f"Неизвестная сущность для read: {entity!r}")
+
+
+async def _write(c: OneCConnector, entity: str, data: dict[str, Any]) -> dict[str, Any]:
+    key = data.pop("idempotency_key", None)
+    key = str(key) if key else None
+    if entity == "counterparty":
+        result = await c.find_or_create_counterparty(CounterpartyCreate.model_validate(data), key)
+        return _dump(result)
+    if entity == "order":
+        created = await c.create_order(OrderCreate.model_validate(data), key)
+        return _dump(created)
+    raise ValueError(f"Неизвестная сущность для write: {entity!r}")
 
 
 def _peek_event_type(body: bytes) -> str | None:

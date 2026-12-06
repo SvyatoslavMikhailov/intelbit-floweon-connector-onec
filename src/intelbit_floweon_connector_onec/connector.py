@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import re
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from typing import Any, TypeVar
 
 import httpx
@@ -102,6 +104,20 @@ class OneCConnector:
     async def aclose(self) -> None:
         """Закрыть HTTP-соединения с 1С."""
         await self._api.aclose()
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[OneCConnector]:
+        """Коннектор со своим пулом соединений на время блока; ключ и конфиг — общие.
+
+        Для параллельных вызовов в одном event loop: закрытие пула одного вызова не обрывает
+        запросы другого.
+        """
+        clone = copy.copy(self)
+        clone._api = self._api.fork()
+        try:
+            yield clone
+        finally:
+            await clone._api.aclose()
 
     async def __aenter__(self) -> OneCConnector:
         return self

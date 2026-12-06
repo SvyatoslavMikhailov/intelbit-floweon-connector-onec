@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import ssl
 from collections.abc import Mapping
@@ -95,6 +96,12 @@ class IntegrationApiClient:
                 timeout=self._timeout, transport=self._transport, verify=self._ssl
             )
         return self._client
+
+    def fork(self) -> IntegrationApiClient:
+        """Тот же конфиг, токен и TLS, но свой пул соединений — для параллельного вызова."""
+        clone = copy.copy(self)
+        clone._client = None
+        return clone
 
     async def aclose(self) -> None:
         if self._client is not None:
