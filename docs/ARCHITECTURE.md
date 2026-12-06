@@ -19,6 +19,32 @@
 | `models.py` | Модели схем контракта |
 | `connector.py` | `OneCConnector`: потоки K, N, O, Z, производные ключи идемпотентности, курсоры |
 | `webhooks.py` | Подпись, окно времени, конверт событий, dedup |
+| `plugin.py` | `OneCPlugin`: плагин ядра Фловеона (`ConnectorPlugin` SDK, entry point `intelbit.connector.onec`) |
+
+## Плагин ядра
+
+Ядро Фловеона запускает коннектор отдельным процессом через `PluginEntrypoint` SDK и вызывает
+`read(entity, params)`, `write(entity, data)`, `subscribe(headers, body)`.
+
+| read | Параметры |
+|---|---|
+| `organization`, `warehouse`, `price_type` | — |
+| `counterparty` | `id` \| `country` + `tax_id` [+ `kpp`] \| полная выгрузка (`limit`) |
+| `product` | `id` \| `ids` \| полная выгрузка (`limit`) |
+| `price` | `price_type_id` [+ `product_ids`] |
+| `stock` | [`product_ids`], [`warehouse_ids`] |
+| `order` | `id` \| `external_system` + `external_id` |
+| `jwks` | — (одна запись: JWKS для публикации ядром) |
+
+`write`: `counterparty` (тело `CounterpartyCreate`) → `{created, counterparty}`; `order` (тело `OrderCreate`) →
+`{created, order}`. Необязательный `idempotency_key` в данных; без него — производный ключ коннектора.
+
+`subscribe` → событие ядра `{event, idempotency_key, entity, entity_id, occurred_at, source, data}`: `event` —
+тип без точки (`product_updated`, `price_updated`, `stock_updated`, `order_status_changed`), `idempotency_key` —
+`event_id` из тела; дедуп по нему делает ядро. Подлинное событие неизвестного типа — `{"ignored": true}`.
+
+Пул соединений закрывается после каждого вызова: ADR-006 запрещает держать соединения между вызовами, а
+PluginRunner открывает новый event loop на каждый вызов.
 
 ## Аутентификация
 

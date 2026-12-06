@@ -22,8 +22,11 @@
   списках проверяются как UUID; одно HTTP-соединение на коннектор (`aclose()`, `async with`); дробный `Decimal`
   без точного представления числом JSON — `ValueError`, а не тихое округление; повтор курсора — `bad_response`;
   подпись вебхука с не-ASCII символами — `WebhookSignatureError`, а не 500.
+- Плагин ядра Фловеона: `OneCPlugin` (`ConnectorPlugin` из floweon-sdk v0.3.1), entry point
+  `intelbit.connector.onec`; read/write по сущностям контракта, `jwks` для публикации ключа, события —
+  `product_updated` и т. д. с `idempotency_key = event_id`. `OneCApiError.status_code` — для разбора ошибок SDK.
 - Мок 1С и контрактные тесты сверяют запросы и ответы со схемами контракта.
-- Зависимости: добавлен `pyjwt[crypto]`; удалены `pyyaml`, `lxml`, `tenacity`, `python-dateutil`.
+- Зависимости: добавлены `pyjwt[crypto]` и `intelbit-floweon-sdk`; удалены `pyyaml`, `lxml`, `tenacity`, `python-dateutil`.
 
 
 ### Изменено

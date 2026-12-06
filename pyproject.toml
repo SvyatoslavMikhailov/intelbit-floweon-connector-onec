@@ -13,7 +13,12 @@ dependencies = [
     "pydantic>=2.0",
     "httpx>=0.27",
     "pyjwt[crypto]>=2.8",
+    "intelbit-floweon-sdk",
 ]
+
+# Плагин ядра Фловеона: type коннектора в пресете — intelbit.connector.onec.
+[project.entry-points."floweon.connectors"]
+"intelbit.connector.onec" = "intelbit_floweon_connector_onec.plugin:OneCPlugin"
 
 [project.optional-dependencies]
 dev = ["ruff", "mypy", "pytest", "pytest-asyncio", "pytest-httpx", "pyyaml", "types-PyYAML", "jsonschema", "fakeredis", "fastapi"]
@@ -22,6 +27,9 @@ dev = ["ruff", "mypy", "pytest", "pytest-asyncio", "pytest-httpx", "pyyaml", "ty
 Homepage = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-connector-onec"
 Repository = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-connector-onec"
 Documentation = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-connector-onec/tree/main/docs"
+
+[tool.uv.sources]
+intelbit-floweon-sdk = { git = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-sdk", tag = "v0.3.1" }
 
 [tool.ruff]
 line-length = 100

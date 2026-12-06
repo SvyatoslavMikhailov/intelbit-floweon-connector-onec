@@ -37,6 +37,10 @@ async with OneCConnector(config) as connector:  # см. docs/CONFIGURATION.md
 
 Полный пример — [examples/basic_usage.py](examples/basic_usage.py).
 
+В ядре Фловеона коннектор — плагин `type: "intelbit.connector.onec"` (`OneCPlugin`): сущности read/write и формат
+событий — [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#плагин-ядра), фрагмент пресета —
+[examples/preset-snippet.yaml](examples/preset-snippet.yaml).
+
 ## Разработка
 
 ```bash

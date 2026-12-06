@@ -39,6 +39,11 @@ class OneCApiError(Exception):
         self.retry_after = retry_after
 
     @property
+    def status_code(self) -> int:
+        """HTTP-статус под именем, по которому PluginEntrypoint SDK узнаёт 5xx и 429."""
+        return self.status
+
+    @property
     def retryable(self) -> bool:
         """Повтор той же операции (с тем же ключом идемпотентности) имеет смысл."""
         return self.status == 0 or self.status in (408, 429) or self.status >= 500

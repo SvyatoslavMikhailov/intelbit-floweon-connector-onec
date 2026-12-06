@@ -151,6 +151,8 @@ class IntegrationApiClient:
                 )
             except httpx.TransportError as exc:
                 last_error = OneCApiError(0, "transport_error", type(exc).__name__, str(exc))
+                # Причина видна SDK: ConnectError — запрос заведомо не дошёл до 1С.
+                last_error.__cause__ = exc
                 continue
             if response.status_code < 400:
                 return response.status_code, _json_object(response)

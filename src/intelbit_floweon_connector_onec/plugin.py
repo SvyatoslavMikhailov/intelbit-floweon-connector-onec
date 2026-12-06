@@ -1,0 +1,253 @@
+"""OneCPlugin — коннектор 1С как плагин ядра Фловеона (``ConnectorPlugin`` из floweon-sdk, ADR-006).
+
+Ядро запускает плагин в отдельном процессе и вызывает ``read`` / ``write`` / ``subscribe``.
+Плагин — тонкий слой над ``OneCConnector``: сущности ниже — те же операции интеграционного API.
+
+ADR-006: соединения между вызовами не держим. PluginRunner к тому же открывает новый event loop
+на каждый вызов, а пул ``httpx.AsyncClient`` привязан к своему loop, поэтому после каждого
+``read`` / ``write`` пул закрывается. Внутри одного вызова (выгрузка по курсору) он общий.
+
+Дедуп событий — в ядре по ``idempotency_key`` (= ``event_id`` из тела под подписью).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any, TypeVar
+
+import httpx
+from floweon_sdk import ConnectorPlugin, PluginManifest, PluginType
+from floweon_sdk.connector import PluginContext, PluginHealth
+from pydantic import BaseModel
+
+from intelbit_floweon_connector_onec import __version__
+from intelbit_floweon_connector_onec.connector import OneCConnector
+from intelbit_floweon_connector_onec.models import (
+    CounterpartyCreate,
+    ExternalRef,
+    IntegrationEvent,
+    OrderCreate,
+    PriceUpdated,
+    ProductUpdated,
+    StockUpdated,
+    TaxIdentity,
+)
+from intelbit_floweon_connector_onec.webhooks import SUPPORTED_EVENTS, WebhookSignatureError
+
+_MANIFEST = PluginManifest(
+    id="intelbit.floweon.connector.onec",
+    version=__version__,
+    plugin_type=PluginType.CONNECTOR,
+    name="1C Connector",
+    description="Коннектор 1С (интеграционный API расширения intelbit_1C) для Интелбит.Фловеон",
+    author="ООО Интелбит",
+    license="Apache-2.0",
+)
+
+READ_ENTITIES = frozenset(
+    {
+        "organization",
+        "warehouse",
+        "price_type",
+        "counterparty",
+        "product",
+        "price",
+        "stock",
+        "order",
+        "jwks",
+    }
+)
+WRITE_ENTITIES = frozenset({"counterparty", "order"})
+
+_T = TypeVar("_T")
+
+
+def event_name(event_type: str) -> str:
+    """Имя события для ядра — ``product_updated``: точка недопустима в routing key."""
+    return event_type.replace(".", "_")
+
+
+def _dump(model: BaseModel) -> dict[str, Any]:
+    return model.model_dump(mode="json")
+
+
+def _ids(params: dict[str, Any], key: str) -> list[str]:
+    value = params.get(key)
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        return [v for v in value.split(",") if v]
+    return [str(v) for v in value]
+
+
+async def _collect(items: AsyncIterator[BaseModel]) -> list[dict[str, Any]]:
+    return [_dump(item) async for item in items]
+
+
+class OneCPlugin(ConnectorPlugin):
+    """Плагин ядра поверх ``OneCConnector``.
+
+    read: ``organization``, ``warehouse``, ``price_type``; ``counterparty`` (``id`` | ``country`` +
+    ``tax_id`` [+ ``kpp``] | полная выгрузка); ``product`` (``id`` | ``ids`` | полная выгрузка);
+    ``price`` (``price_type_id`` [+ ``product_ids``]); ``stock`` ([``product_ids``],
+    [``warehouse_ids``]); ``order`` (``id`` | ``external_system`` + ``external_id``); ``jwks``.
+
+    write: ``counterparty`` (тело ``CounterpartyCreate``) и ``order`` (тело ``OrderCreate``);
+    необязательный ``idempotency_key`` в данных — иначе производный ключ коннектора.
+    """
+
+    manifest = _MANIFEST
+
+    def __init__(
+        self,
+        config: dict[str, Any],
+        _transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.config = config
+        self._transport = _transport
+        # Конфиг проверяется сразу (fail-closed): плагин с неполным конфигом не стартует.
+        self._connector = OneCConnector(config, _transport=_transport)
+
+    # --- lifecycle (ADR-006) --------------------------------------------- #
+
+    async def init(self, context: PluginContext) -> None:
+        await self._connector.aclose()
+        self.config = context.config
+        self._connector = OneCConnector(self.config, _transport=self._transport)
+
+    async def start(self) -> None:
+        """Соединения открываются по требованию внутри вызова — стартовать нечего."""
+
+    async def stop(self) -> None:
+        await self._connector.aclose()
+
+    async def health_check(self) -> PluginHealth:
+        # Конфиг проверен в конструкторе. Проверка базы 1С (служебный /system/info) — когда он
+        # начнёт принимать токен интеграционного API.
+        return PluginHealth(healthy=True)
+
+    # --- read / write (ConnectorPlugin) ---------------------------------- #
+
+    async def read(self, entity: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        return await self._call(lambda: self._read(entity, params or {}))
+
+    async def write(self, entity: str, data: dict[str, Any]) -> dict[str, Any]:
+        return await self._call(lambda: self._write(entity, dict(data or {})))
+
+    async def subscribe(self, headers: dict[str, str], body: bytes) -> dict[str, Any]:
+        """Входящее событие 1С → каноническое событие ядра.
+
+        Подпись проверяется до разбора тела. Подлинное событие неизвестного типа (1С новее
+        коннектора) — ``{"ignored": True}``: отказ 4xx 1С посчитала бы ошибкой события.
+        """
+        webhooks = self._connector.webhooks
+        if webhooks is None:
+            raise WebhookSignatureError("Приём webhook выключен (webhooks.enabled=false)")
+        webhooks.verify_signature(headers, body)
+        event_type = _peek_event_type(body)
+        if event_type is not None and event_type not in SUPPORTED_EVENTS:
+            return {"ignored": True, "event": event_name(event_type)}
+        event = webhooks.parse_event(headers, body)
+        return _canonical(event)
+
+    # --- реализация ------------------------------------------------------ #
+
+    async def _call(self, operation: Callable[[], Awaitable[_T]]) -> _T:
+        try:
+            return await operation()
+        finally:
+            await self._connector.aclose()
+
+    async def _read(self, entity: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        c = self._connector
+        entity_id = params.get("id")
+        limit = int(params.get("limit", 100))
+        if entity == "organization":
+            return [_dump(o) for o in await c.list_organizations()]
+        if entity == "warehouse":
+            return [_dump(w) for w in await c.list_warehouses()]
+        if entity == "price_type":
+            return [_dump(p) for p in await c.list_price_types()]
+        if entity == "counterparty":
+            if entity_id is not None:
+                return [_dump(await c.get_counterparty(str(entity_id)))]
+            if params.get("tax_id"):
+                tax = TaxIdentity.model_validate(
+                    {k: params[k] for k in ("country", "tax_id", "kpp") if params.get(k)}
+                )
+                return [_dump(x) for x in await c.find_counterparties(tax)]
+            return await _collect(c.iter_counterparties(limit))
+        if entity == "product":
+            if entity_id is not None:
+                return [_dump(await c.get_product(str(entity_id)))]
+            ids = _ids(params, "ids")
+            if ids:
+                return [_dump(p) for p in await c.get_products(ids)]
+            return await _collect(c.iter_products(limit))
+        if entity == "price":
+            return await _collect(
+                c.iter_prices(
+                    str(params.get("price_type_id") or ""), _ids(params, "product_ids"), limit
+                )
+            )
+        if entity == "stock":
+            return await _collect(
+                c.iter_stock(_ids(params, "product_ids"), _ids(params, "warehouse_ids"), limit)
+            )
+        if entity == "order":
+            if entity_id is not None:
+                return [_dump(await c.get_order(str(entity_id)))]
+            ref = ExternalRef.model_validate(
+                {"system": params.get("external_system"), "id": params.get("external_id")}
+            )
+            return [_dump(o) for o in await c.find_orders(ref)]
+        if entity == "jwks":
+            return [c.jwks()]
+        raise ValueError(f"Неизвестная сущность для read: {entity!r}")
+
+    async def _write(self, entity: str, data: dict[str, Any]) -> dict[str, Any]:
+        key = data.pop("idempotency_key", None)
+        key = str(key) if key else None
+        if entity == "counterparty":
+            result = await self._connector.find_or_create_counterparty(
+                CounterpartyCreate.model_validate(data), key
+            )
+            return _dump(result)
+        if entity == "order":
+            created = await self._connector.create_order(OrderCreate.model_validate(data), key)
+            return _dump(created)
+        raise ValueError(f"Неизвестная сущность для write: {entity!r}")
+
+
+def _peek_event_type(body: bytes) -> str | None:
+    """``event_type`` из тела без проверки по контракту; не JSON — решит ``parse_event``."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    value = data.get("event_type") if isinstance(data, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def _entity_id(event: IntegrationEvent) -> str:
+    if isinstance(event, ProductUpdated):
+        return event.data.id
+    if isinstance(event, PriceUpdated):
+        return f"{event.data.product_id}:{event.data.price_type_id}"
+    if isinstance(event, StockUpdated):
+        return f"{event.data.product_id}:{event.data.warehouse_id}"
+    return event.data.order_id
+
+
+def _canonical(event: IntegrationEvent) -> dict[str, Any]:
+    entity = event.event_type.split(".", 1)[0]
+    return {
+        "event": event_name(event.event_type),
+        "idempotency_key": event.event_id,
+        "entity": entity,
+        "entity_id": _entity_id(event),
+        "occurred_at": event.occurred_at,
+        "source": _dump(event.source),
+        "data": _dump(event.data),
+    }
