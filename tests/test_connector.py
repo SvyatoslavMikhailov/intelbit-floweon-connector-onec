@@ -8,12 +8,14 @@ from typing import Any
 
 import pytest
 from pydantic import ValidationError
+from pytest_httpx import HTTPXMock
 
 from intelbit_floweon_connector_onec import (
     ConfigurationError,
     CounterpartyCreate,
     ExternalRef,
     Money,
+    OneCApiError,
     OneCConnector,
     OrderCreate,
     OrderLineCreate,
@@ -95,7 +97,60 @@ class TestConfig:
             await OneCConnector(cfg).on_webhook({}, b"{}")
 
 
+BASE = "https://1c.test/hs/intelbit-1c-integration/v1"
+
+
+class TestIds:
+    @pytest.mark.parametrize("bad", ["x?limit=1", "../counterparties", "a/b", "", "{0e000000}"])
+    async def test_path_id_must_be_uuid(
+        self, config: dict[str, Any], bad: str, httpx_mock: HTTPXMock
+    ) -> None:
+        async with OneCConnector(config) as connector:
+            for call in (connector.get_order, connector.get_product, connector.get_counterparty):
+                with pytest.raises(ValueError, match="UUID"):
+                    await call(bad)
+            with pytest.raises(ValueError, match="UUID"):
+                await connector.get_products(["0e000000-0000-4000-8000-000000000001", "a,b"])
+        assert httpx_mock.get_requests() == []
+
+    async def test_duplicate_with_bad_order_id(
+        self, config: dict[str, Any], httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(
+            status_code=409,
+            json={
+                "type": "about:blank",
+                "title": "duplicate",
+                "status": 409,
+                "code": "duplicate_external_ref",
+                "extensions": {"order_id": "../counterparties"},
+            },
+        )
+        async with OneCConnector(config) as connector:
+            with pytest.raises(OneCApiError) as info:
+                await connector.create_order(_order())
+        assert info.value.code == "bad_response"
+        assert len(httpx_mock.get_requests()) == 1
+
+
+class TestPages:
+    async def test_cursor_cycle_detected(
+        self, config: dict[str, Any], httpx_mock: HTTPXMock
+    ) -> None:
+        for cursor in ("A", "B", "A"):
+            httpx_mock.add_response(json={"items": [], "next_cursor": cursor})
+        async with OneCConnector(config) as connector:
+            with pytest.raises(OneCApiError, match="next_cursor"):
+                _ = [p async for p in connector.iter_products()]
+        assert len(httpx_mock.get_requests()) == 3
+
+
 class TestMoney:
+    @pytest.mark.parametrize("value", ["Infinity", "-Infinity", "NaN"])
+    def test_not_finite(self, value: str) -> None:
+        with pytest.raises(ValueError, match="конечным"):
+            Money.from_decimal(Decimal(value), "RUB")
+
     def test_from_decimal(self) -> None:
         assert Money.from_decimal(Decimal("499.90"), "RUB").amount == "49990"
         assert Money(amount="-150", currency="RUB").to_decimal() == Decimal("-1.50")

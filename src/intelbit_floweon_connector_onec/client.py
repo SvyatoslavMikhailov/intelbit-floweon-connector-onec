@@ -5,6 +5,7 @@
 - Повтор — только сбой транспорта, 408, 429 и 5xx. ``Retry-After`` не больше
   ``max_retry_after_sec`` выжидается, больше — ошибка с ``retry_after`` вызывающему.
 - Тело мутации сериализуется детерминированно: тот же ключ с другими байтами 1С отвергает (409).
+- Одно HTTP-соединение (пул ``httpx.AsyncClient``) на клиента; закрывать — ``aclose()``.
 """
 
 from __future__ import annotations
@@ -35,7 +36,15 @@ def dumps_body(body: Mapping[str, Any]) -> bytes:
 
 def _json_default(value: object) -> object:
     if isinstance(value, Decimal):
-        return int(value) if value == value.to_integral_value() else float(value)
+        if not value.is_finite():
+            raise ValueError("NaN и бесконечность не передаются числом JSON")
+        if value == value.to_integral_value():
+            return int(value)
+        # Дробь уходит числом JSON через float: только если float передаёт её точно.
+        as_float = float(value)
+        if Decimal(repr(as_float)) != value:
+            raise ValueError(f"Число {value} не передаётся числом JSON без потери точности")
+        return as_float
     raise TypeError(f"Не сериализуется в JSON: {type(value).__name__}")
 
 
@@ -51,6 +60,12 @@ class IntegrationApiClient:
         base_url = str(config.get("base_url") or "").strip()
         if not base_url:
             raise ConfigurationError("Не задан обязательный ключ api.base_url")
+        scheme = httpx.URL(base_url).scheme
+        if scheme != "https" and not (scheme == "http" and config.get("allow_insecure_http")):
+            # Токен по http уходит открытым текстом: http — только явно, для стенда и мока.
+            raise ConfigurationError(
+                "api.base_url должен быть https:// (http — только с api.allow_insecure_http)"
+            )
         self._base_url = base_url.rstrip("/")
         self._timeout = float(config.get("timeout", 30.0))
         self._max_retry_after = float(config.get("max_retry_after_sec", 30))
@@ -72,6 +87,19 @@ class IntegrationApiClient:
                 "mTLS: не читаются api.client_cert_path / api.client_key_path / api.ca_bundle_path"
             ) from exc
         self._sleep = asyncio.sleep
+        self._client: httpx.AsyncClient | None = None
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout, transport=self._transport, verify=self._ssl
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
 
     async def get(self, path: str, params: Mapping[str, str] | None = None) -> dict[str, Any]:
         return await self._request("GET", path, params=params)
@@ -114,18 +142,13 @@ class IntegrationApiClient:
             if idempotency_key is not None:
                 headers["Idempotency-Key"] = idempotency_key
             try:
-                async with httpx.AsyncClient(
-                    timeout=self._timeout,
-                    transport=self._transport,
-                    verify=self._ssl,
-                ) as client:
-                    response = await client.request(
-                        method,
-                        f"{self._base_url}{path}",
-                        params=params,
-                        content=content,
-                        headers=headers,
-                    )
+                response = await self._http().request(
+                    method,
+                    f"{self._base_url}{path}",
+                    params=params,
+                    content=content,
+                    headers=headers,
+                )
             except httpx.TransportError as exc:
                 last_error = OneCApiError(0, "transport_error", type(exc).__name__, str(exc))
                 continue

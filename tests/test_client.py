@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -50,7 +51,7 @@ def _self_signed(tmp_path: Path, pem: str) -> tuple[str, str]:
 
 
 @pytest.fixture
-def client(config: dict[str, Any]) -> IntegrationApiClient:
+async def client(config: dict[str, Any]) -> AsyncIterator[IntegrationApiClient]:
     c = IntegrationApiClient(config["api"], JwtSigner(config["auth"]))
     c.sleeps: list[float] = []  # type: ignore[attr-defined]
 
@@ -58,7 +59,8 @@ def client(config: dict[str, Any]) -> IntegrationApiClient:
         c.sleeps.append(delay)  # type: ignore[attr-defined]
 
     c._sleep = fake_sleep  # type: ignore[method-assign]
-    return c
+    yield c
+    await c.aclose()
 
 
 class TestRetry:
@@ -150,6 +152,24 @@ class TestRequest:
         assert content == '{"a":2,"b":1.5,"c":"ж"}'.encode()
         assert json.loads(content) == {"a": 2, "b": 1.5, "c": "ж"}
 
+    @pytest.mark.parametrize("value", ["NaN", "Infinity", "1.00000000000000001"])
+    def test_dumps_rejects_inexact_decimal(self, value: str) -> None:
+        with pytest.raises(ValueError):
+            dumps_body({"q": Decimal(value)})
+
+    def test_dumps_keeps_exact_fraction(self) -> None:
+        assert dumps_body({"q": Decimal("0.10"), "n": Decimal("1E+3")}) == b'{"n":1000,"q":0.1}'
+
+    async def test_connection_reused(
+        self, client: IntegrationApiClient, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(json={"items": []})
+        httpx_mock.add_response(json={"items": []})
+        await client.get("/warehouses")
+        first = client._client
+        await client.get("/warehouses")
+        assert first is not None and client._client is first
+
     def test_dumps_rejects_unknown_types(self) -> None:
         with pytest.raises(TypeError):
             dumps_body({"a": object()})
@@ -166,6 +186,15 @@ class TestConfig:
     def test_base_url_required(self, config: dict[str, Any]) -> None:
         with pytest.raises(ConfigurationError, match=r"api\.base_url"):
             IntegrationApiClient({}, JwtSigner(config["auth"]))
+
+    @pytest.mark.parametrize("url", ["http://1c.test", "ftp://1c.test", "1c.test"])
+    def test_https_required(self, config: dict[str, Any], url: str) -> None:
+        with pytest.raises(ConfigurationError, match="https"):
+            IntegrationApiClient({"base_url": url}, JwtSigner(config["auth"]))
+
+    def test_http_only_explicitly(self, config: dict[str, Any]) -> None:
+        api = {"base_url": "http://1c.test", "allow_insecure_http": True}
+        IntegrationApiClient(api, JwtSigner(config["auth"]))
 
     def test_mtls_cert_loaded(self, config: dict[str, Any], tmp_path: Path) -> None:
         cert, key = _self_signed(tmp_path, config["auth"]["private_key"])

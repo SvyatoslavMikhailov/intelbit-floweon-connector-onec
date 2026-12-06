@@ -19,7 +19,11 @@ from intelbit_floweon_connector_onec import (
 
 
 async def main(config: dict[str, Any]) -> None:
-    connector = OneCConnector(config)
+    async with OneCConnector(config) as connector:
+        await _run(connector)
+
+
+async def _run(connector: OneCConnector) -> None:
 
     organization = (await connector.list_organizations())[0]
     async for product in connector.iter_products():

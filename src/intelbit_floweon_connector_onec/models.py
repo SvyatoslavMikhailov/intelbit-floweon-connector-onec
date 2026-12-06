@@ -36,6 +36,8 @@ class Money(BaseModel):
     @classmethod
     def from_decimal(cls, value: Decimal, currency: str, minor_units: int = 2) -> Money:
         """Из суммы в основных единицах; дробь мельче минорной единицы — ошибка, не округление."""
+        if not value.is_finite():
+            raise ValueError("Сумма должна быть конечным числом")
         minor = value.scaleb(minor_units)
         if minor != minor.to_integral_value():
             raise ValueError(f"Сумма {value} не делится на минорные единицы ({minor_units} знака)")

@@ -16,6 +16,12 @@
   429, 5xx; `Retry-After` больше `max_retry_after_sec` возвращается вызывающему.
 - События `product.updated`, `price.updated`, `stock.updated`, `order.status_changed` в конверте `IntegrationEvent`;
   `X-Event-Id` и `X-Event-Type` сверяются с телом, dedup — по `event_id` тела.
+- Дедуп событий — `webhooks.claim()` / `webhooks.release()` (async, Redis синхронный или `redis.asyncio`);
+  `release` после неудачной обработки, чтобы повтор доставки из 1С не потерялся. `deduplicate()` удалён.
+- Надёжность: `api.base_url` только `https://` (`http://` — с `api.allow_insecure_http`); идентификаторы в путях и
+  списках проверяются как UUID; одно HTTP-соединение на коннектор (`aclose()`, `async with`); дробный `Decimal`
+  без точного представления числом JSON — `ValueError`, а не тихое округление; повтор курсора — `bad_response`;
+  подпись вебхука с не-ASCII символами — `WebhookSignatureError`, а не 500.
 - Мок 1С и контрактные тесты сверяют запросы и ответы со схемами контракта.
 - Зависимости: добавлен `pyjwt[crypto]`; удалены `pyyaml`, `lxml`, `tenacity`, `python-dateutil`.
 

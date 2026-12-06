@@ -79,6 +79,11 @@ class TestVerifySignature:
         body = b"{}"
         _make_receiver().verify_signature({"x-signature": _make_signature(body)}, body)
 
+    def test_non_ascii_signature_is_401_not_500(self) -> None:
+        headers = {"X-Signature": f"t={int(time.time())},v1=ж"}
+        with pytest.raises(WebhookSignatureError, match="HMAC"):
+            _make_receiver().verify_signature(headers, b"{}")
+
     def test_invalid_timestamp_raises(self) -> None:
         with pytest.raises(WebhookSignatureError, match="целым"):
             _make_receiver().verify_signature({"X-Signature": "t=notanumber,v1=abc"}, b"body")
@@ -92,12 +97,25 @@ class TestSecret:
 
 
 class TestDeduplicate:
-    def test_first_then_duplicate(self) -> None:
-        redis = fakeredis.FakeRedis()
+    @pytest.mark.parametrize("redis_cls", [fakeredis.FakeRedis, fakeredis.FakeAsyncRedis])
+    async def test_first_then_duplicate(self, redis_cls: type) -> None:
+        redis = redis_cls()
         receiver = _make_receiver()
-        assert receiver.deduplicate("evt-1", redis) is True
-        assert receiver.deduplicate("evt-1", redis) is False
-        assert receiver.deduplicate("evt-2", redis) is True
+        assert await receiver.claim("evt-1", redis) is True
+        assert await receiver.claim("evt-1", redis) is False
+        assert await receiver.claim("evt-2", redis) is True
+
+    @pytest.mark.parametrize("redis_cls", [fakeredis.FakeRedis, fakeredis.FakeAsyncRedis])
+    async def test_release_lets_redelivery_through(self, redis_cls: type) -> None:
+        redis = redis_cls()
+        receiver = _make_receiver()
+        assert await receiver.claim("evt-1", redis) is True
+        await receiver.release("evt-1", redis)  # обработка упала
+        assert await receiver.claim("evt-1", redis) is True
+
+    async def test_empty_event_id(self) -> None:
+        with pytest.raises(ValueError):
+            await _make_receiver().claim("", fakeredis.FakeRedis())
 
 
 class TestParseEvent:

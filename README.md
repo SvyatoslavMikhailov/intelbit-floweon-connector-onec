@@ -16,7 +16,7 @@
   логическую операцию; по умолчанию производный (UUID v5 от `external_ref` или налоговой идентификации), поэтому
   повтор шага после сбоя не создаёт второй документ.
 - **События 1С.** `product.updated`, `price.updated`, `stock.updated`, `order.status_changed`: подпись HMAC-SHA256,
-  окно 300 с, разбор конверта, dedup по `event_id` тела.
+  окно 300 с, разбор конверта, dedup по `event_id` тела (`claim` / `release`).
 - **Ошибки.** `OneCApiError` с кодом Problem из контракта, `extensions` и `retry_after`. Повторы — только сбой
   транспорта, 408, 429, 5xx; длинный `Retry-After` (API выключен в 1С) возвращается вызывающему.
 
@@ -29,10 +29,10 @@
 ```python
 from intelbit_floweon_connector_onec import ExternalRef, OneCConnector, OrderCreate
 
-connector = OneCConnector(config)  # см. docs/CONFIGURATION.md
-async for product in connector.iter_products():
-    ...
-result = await connector.create_order(order)  # result.created, result.order
+async with OneCConnector(config) as connector:  # см. docs/CONFIGURATION.md
+    async for product in connector.iter_products():
+        ...
+    result = await connector.create_order(order)  # result.created, result.order
 ```
 
 Полный пример — [examples/basic_usage.py](examples/basic_usage.py).

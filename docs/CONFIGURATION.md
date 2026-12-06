@@ -7,7 +7,8 @@
 
 | Ключ | Обязательный | Описание |
 |---|---|---|
-| `base_url` | да | Адрес публикации API в 1С, например `https://1c.company.ru/UT11/hs/intelbit-1c-integration/v1` |
+| `base_url` | да | Адрес публикации API в 1С, только `https://`, например `https://1c.company.ru/UT11/hs/intelbit-1c-integration/v1` |
+| `allow_insecure_http` | нет | `true` разрешает `http://` в `base_url` — только для стенда и мока: токен уходит открытым текстом. По умолчанию `false` |
 | `timeout` | нет | Таймаут HTTP, с; по умолчанию 30 |
 | `max_retry_after_sec` | нет | Наибольший `Retry-After`, который коннектор выжидает сам; больше — ошибка вызывающему. По умолчанию 30 |
 | `client_cert_path`, `client_key_path` | вместе | Клиентский сертификат и ключ mTLS (PEM). 1С сверяет отпечаток со списком зарегистрированных сертификатов |
@@ -35,5 +36,17 @@
 | `enabled` | нет | По умолчанию `true` |
 | `webhook_secret` | при `enabled` | Секрет HMAC, не короче 16 символов; то же — в константе секрета приёмника Фловеона в 1С |
 | `replay_window_sec` | нет | Окно времени подписи, с; по умолчанию 300 |
+
+Повторы доставки отсекает приёмник Фловеона через Redis (синхронный клиент или `redis.asyncio`):
+
+```python
+event = await connector.on_webhook(headers, body)  # 401 / 400 — исключения
+if await connector.webhooks.claim(event.event_id, redis):  # False — дубликат, ответить 2xx
+    try:
+        ...  # обработка
+    except Exception:
+        await connector.webhooks.release(event.event_id, redis)  # 1С повторит доставку
+        raise
+```
 
 ## Пример — [examples/preset-snippet.yaml](../examples/preset-snippet.yaml)

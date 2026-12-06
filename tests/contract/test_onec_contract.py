@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -37,13 +38,14 @@ ROOT = Path(__file__).parent.parent.parent
 
 
 @pytest.fixture
-def setup(config: dict[str, Any]) -> tuple[OneCConnector, Any]:
+async def setup(config: dict[str, Any]) -> AsyncIterator[tuple[OneCConnector, Any]]:
     # Мок отвечает от корня: путь публикации 1С (/hs/…/v1) задаёт администратор, не контракт.
     config["api"]["base_url"] = "http://1c.test"
+    config["api"]["allow_insecure_http"] = True
     probe = OneCConnector(config)
     app = create_app(probe.jwks())
-    connector = OneCConnector(config, _transport=httpx.ASGITransport(app=app))
-    return connector, app
+    async with OneCConnector(config, _transport=httpx.ASGITransport(app=app)) as connector:
+        yield connector, app
 
 
 def _order(deal: str = "1842", qty: str = "2") -> OrderCreate:
@@ -161,12 +163,12 @@ async def test_api_disabled_is_reported(setup: tuple[OneCConnector, Any]) -> Non
 
 
 async def test_foreign_token_rejected(config: dict[str, Any]) -> None:
-    config["api"]["base_url"] = "http://1c.test"
+    config["api"].update(base_url="http://1c.test", allow_insecure_http=True)
     app = create_app(OneCConnector(config).jwks())
     other = {**config, "auth": {**config["auth"], "issuer": "https://portal.test"}}
-    connector = OneCConnector(other, _transport=httpx.ASGITransport(app=app))
-    with pytest.raises(OneCApiError) as info:
-        await connector.list_warehouses()
+    async with OneCConnector(other, _transport=httpx.ASGITransport(app=app)) as connector:
+        with pytest.raises(OneCApiError) as info:
+            await connector.list_warehouses()
     assert info.value.code == "unauthenticated"
 
 
