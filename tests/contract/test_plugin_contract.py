@@ -150,3 +150,24 @@ def test_calls_from_different_event_loops(plugin: OneCPlugin) -> None:
     assert asyncio.run(plugin.read("product", {"id": PRODUCTS[0]}))[0]["id"] == PRODUCTS[0]
     with pytest.raises(OneCApiError):
         asyncio.run(plugin.read("product", {"id": "0e000000-0000-4000-8000-0000000000ff"}))
+
+
+async def test_engine_service_keys_are_dropped(config: dict[str, Any]) -> None:
+    # Движок Фловеона кладёт в запись шага служебные ключи (_idempotency_key, _mode): плагин
+    # их отбрасывает, а ключ идемпотентности 1С остаётся производным (по external_ref).
+    from floweon_sdk.entrypoint import PluginEntrypoint
+
+    config["api"].update(base_url="http://1c.test", allow_insecure_http=True)
+    app = create_app(OneCConnector(config).jwks())
+    entry = PluginEntrypoint("intelbit_floweon_connector_onec.plugin:OneCPlugin", config)
+    entry._connector = OneCPlugin(config, _transport=httpx.ASGITransport(app=app))
+    data = {**_order_data("77"), "_idempotency_key": "instance-1:write-order", "_mode": "create"}
+    first = await entry.write({"_entity": "order", "_data": data})
+    assert first.get("created") is True, first
+    data["_idempotency_key"] = "instance-2:write-order"
+    again = await entry.write({"_entity": "order", "_data": data})
+    assert again["order"]["id"] == first["order"]["id"]
+    keys = {
+        h.get("idempotency-key") for m, p, h in app.state.requests if (m, p) == ("POST", "/orders")
+    }
+    assert len(keys) == 1
