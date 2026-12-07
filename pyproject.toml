@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "intelbit-floweon-connector-onec"
-version = "0.3.0"
+version = "0.3.1"
 description = "Коннектор 1С (УТ 11.5, КА 2.5, ERP 2.5) для Интелбит.Фловеон"
 authors = [{ name = "Святослав Михайлов", email = "vceo@intelbit.ru" }]
 readme = "README.md"
