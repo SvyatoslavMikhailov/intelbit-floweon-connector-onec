@@ -455,11 +455,13 @@ def create_app(
     async def list_stock(request: Request) -> JSONResponse:
         by_product = _csv_param(request, "product_ids")
         by_warehouse = _csv_param(request, "warehouse_ids")
+        # По контракту пары с нулём во всех полях не выводятся.
         rows = [
             r
             for r in stock
             if (not by_product or r["product_id"] in by_product)
             and (not by_warehouse or r["warehouse_id"] in by_warehouse)
+            and any(r[f] != 0 for f in ("on_hand", "reserved", "available"))
         ]
         return _ok("StockPage", _page(rows, request))
 
@@ -566,11 +568,22 @@ def _service_endpoints(
 
     @app.post("/_control")
     async def control_(request: Request) -> JSONResponse:
+        """Управление: ``fail_next``, ``order_total_delta``, ``reset_requests``, ``stock``
+        (upsert строк остатка ``{product_id, warehouse_id, on_hand, reserved, available}``)."""
         body = await request.json()
         if "fail_next" in body:
             app.state.fail_next = [tuple(x) for x in body["fail_next"]]
         if "order_total_delta" in body:
             control["order_total_delta"] = int(body["order_total_delta"])
+        for row in body.get("stock") or []:
+            # Upsert строки остатка; нулевая хранится (её отдаст /_emit), /stock её скрывает.
+            new = _stock_row(
+                str(row["product_id"]),
+                str(row["warehouse_id"]),
+                *(str(row[f]) for f in ("on_hand", "reserved", "available")),
+            )
+            key = (new["product_id"], new["warehouse_id"])
+            stock[:] = [r for r in stock if (r["product_id"], r["warehouse_id"]) != key] + [new]
         if body.get("reset_requests"):
             app.state.requests = []
         return JSONResponse({"ok": True})

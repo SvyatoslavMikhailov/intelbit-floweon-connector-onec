@@ -170,3 +170,40 @@ async def test_emit_signed_events(config: dict[str, Any], httpx_mock: HTTPXMock)
     assert status.data.status_1c == "Согласован"
     assert status.data.external_ref is not None and status.data.external_ref.id == "55"
     assert json.loads(received[2].content)["data"]["id"] == P3
+
+
+async def test_control_stock_upsert_and_zero_rows(
+    config: dict[str, Any], httpx_mock: HTTPXMock
+) -> None:
+    app = create_app(OneCConnector(config).jwks(), extended=True)
+    plugin = _plugin(config, app)
+    received: list[httpx.Request] = []
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        received.append(request)
+        return httpx.Response(200)
+
+    httpx_mock.add_callback(accept, url=RECEIVER)
+    zero = {"product_id": P1, "warehouse_id": W2, "on_hand": 0, "reserved": 0, "available": 0}
+    changed = {"product_id": P1, "warehouse_id": W1, "on_hand": 4, "reserved": 1, "available": 3}
+    async with _service(app) as client:
+        await client.post("/_control", json={"stock": [zero, changed]})
+        rows = {r["warehouse_id"]: r for r in await plugin.read("stock", {"product_ids": P1})}
+        # Нулевая пара не выводится; изменённая — заменена, а не задвоена.
+        assert set(rows) == {W1, W4}
+        assert rows[W1]["available"] == "3"
+        reply = await client.post(
+            "/_emit",
+            json={
+                "target_url": RECEIVER,
+                "secret": config["webhooks"]["webhook_secret"],
+                "event_type": "stock.updated",
+                "product_id": P1,
+                "warehouse_id": W2,
+            },
+        )
+    assert reply.json()["status"] == 200
+    (event,) = [
+        await OneCConnector(config).on_webhook(dict(r.headers), r.content) for r in received
+    ]
+    assert isinstance(event, StockUpdated) and event.data.on_hand == 0
