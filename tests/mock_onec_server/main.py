@@ -7,14 +7,35 @@
 - каждый свой ответ проверяет схемой контракта — мок не может разойтись с контрактом молча.
 
 Состояние — в ``create_app()``: каждый тест получает чистую базу.
+
+Мок для e2e пресета Фловеона (отдельный процесс)::
+
+    import sys; sys.path.insert(0, "<корень репозитория коннектора>")
+    import uvicorn
+    from tests.mock_onec_server.main import create_app
+    app = create_app(jwks_url="http://127.0.0.1:8080/jwks/<preset>/onec", extended=True)
+    uvicorn.run(app, host="127.0.0.1", port=8091)
+
+- ``jwks_url`` — JWKS берётся HTTP GET с адреса среды Фловеона (лениво, кэш; неизвестный
+  ``kid`` — перечитать, не чаще раза в 5 с). Адрес недоступен или ключей нет — ``401``: так
+  проверяется вся цепочка доверия, а не словарь ключей теста.
+- ``extended=True`` — данные пресета (четыре склада, четыре товара, отрицательный остаток,
+  архивный товар) и служебные эндпоинты без JWT: ``GET /_state``, ``POST /_control``,
+  ``POST /_emit`` (подписанное событие в приёмник Фловеона).
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import time
 import uuid
+from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+import httpx
 import jwt
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
@@ -29,6 +50,27 @@ WAREHOUSE = "0b000000-0000-4000-8000-000000000001"
 PRICE_TYPE = "0c000000-0000-4000-8000-000000000001"
 PARTNER = "0d000000-0000-4000-8000-000000000001"
 PRODUCTS = [f"0e000000-0000-4000-8000-00000000000{i}" for i in range(1, 4)]
+
+# Данные extended-режима (e2e пресета): склады W1…W4 и товары P1…P4.
+WAREHOUSES_EXT = {
+    f"0b000000-0000-4000-8000-00000000000{i}": name
+    for i, name in enumerate(["Основной", "Второй", "Транзит", "Брак"], start=1)
+}
+W1, W2, W3, W4 = WAREHOUSES_EXT
+P1, P2, P3, P4 = (f"0e000000-0000-4000-8000-00000000000{i}" for i in range(1, 5))
+INFOBASE_ID = "mock-ut11"
+EXTENSION_VERSION = "0.1.0"
+JWKS_REFRESH_SEC = 5.0
+
+# Человекочитаемый статус заказа 1С (status_1c) по статусу контракта.
+STATUS_1C = {
+    "draft": "Не согласован",
+    "submitted": "На согласовании",
+    "confirmed": "Согласован",
+    "shipping": "К отгрузке",
+    "delivered": "Закрыт",
+    "cancelled": "Отменён",
+}
 
 
 def _problem(
@@ -60,9 +102,98 @@ def _money(minor: int) -> dict[str, str]:
     return {"amount": str(minor), "currency": "RUB"}
 
 
-def create_app(jwks: dict[str, Any]) -> FastAPI:
+def _extended_products() -> list[dict[str, Any]]:
+    def product(pid: str, n: int, name: str, unit: dict[str, Any], vat: str) -> dict[str, Any]:
+        return {
+            "id": pid,
+            "code": f"00-0000000{n}",
+            "sku": f"ART-{n}",
+            "name": name,
+            "full_name": name,
+            "kind": "goods",
+            "unit": unit,
+            "vat_rate": vat,
+            "group_id": None,
+            "archived": False,
+        }
+
+    archived = product(P4, 4, "Снятый товар", {"id": None, "code": "796", "name": "шт"}, "20")
+    archived["archived"] = True
+    return [
+        product(P1, 1, "Кабель", {"id": None, "code": "796", "name": "шт"}, "20"),
+        product(P2, 2, "Краска", {"id": None, "code": "166", "name": "кг"}, "10"),
+        product(P3, 3, "Плёнка", {"id": None, "code": "778", "name": "упак"}, "none"),
+        archived,
+    ]
+
+
+def _stock_row(pid: str, wid: str, on_hand: str, reserved: str, available: str) -> dict[str, Any]:
+    # Числа JSON (не строки): в контракте number; дробные — как дала бы 1С.
+    def num(v: str) -> int | float:
+        d = Decimal(v)
+        return int(d) if d == d.to_integral_value() else float(d)
+
+    return {
+        "product_id": pid,
+        "warehouse_id": wid,
+        "on_hand": num(on_hand),
+        "reserved": num(reserved),
+        "available": num(available),
+    }
+
+
+class _RemoteJwks:
+    """JWKS с адреса среды Фловеона: лениво, кэш, перечитывание при неизвестном kid."""
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._keys: dict[str, jwt.PyJWK] = {}
+        self._fetched_at = 0.0
+
+    async def get(self, kid: str) -> jwt.PyJWK | None:
+        if kid not in self._keys and time.monotonic() - self._fetched_at >= JWKS_REFRESH_SEC:
+            self._fetched_at = time.monotonic()
+            try:
+                async with httpx.AsyncClient(timeout=5) as client:
+                    response = await client.get(self._url)
+                if response.status_code == 200:
+                    self._keys = {k["kid"]: jwt.PyJWK(k) for k in response.json().get("keys", [])}
+                else:
+                    self._keys = {}
+            except (httpx.HTTPError, ValueError, KeyError, jwt.PyJWTError):
+                self._keys = {}
+        return self._keys.get(kid)
+
+
+def _sign(secret: str, body: bytes) -> str:
+    t = str(int(time.time()))
+    v1 = hmac.new(secret.encode(), f"{t}.".encode() + body, hashlib.sha256).hexdigest()
+    return f"t={t},v1={v1}"
+
+
+def _line_total(unit_minor: int, quantity: Any, discount: Any) -> int:
+    """Сумма строки в копейках после ручной скидки — как посчитала бы 1С."""
+    value = Decimal(unit_minor) * Decimal(str(quantity))
+    value *= 1 - Decimal(str(discount or 0)) / 100
+    return int(value.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+
+
+def create_app(
+    jwks: dict[str, Any] | None = None,
+    *,
+    jwks_url: str | None = None,
+    issuer: str = ISSUER,
+    audience: str = AUDIENCE,
+    extended: bool = False,
+) -> FastAPI:
+    if (jwks is None) == (jwks_url is None):
+        raise ValueError("create_app: нужен ровно один из jwks / jwks_url")
     app = FastAPI(title="Мок интеграционного API 1С")
-    keys = {k["kid"]: jwt.PyJWK(k) for k in jwks["keys"]}
+    static_keys = {k["kid"]: jwt.PyJWK(k) for k in jwks["keys"]} if jwks is not None else {}
+    remote = _RemoteJwks(jwks_url) if jwks_url is not None else None
+
+    async def signing_key(kid: str) -> jwt.PyJWK | None:
+        return await remote.get(kid) if remote is not None else static_keys.get(kid)
 
     counterparties: dict[str, dict[str, Any]] = {
         "0f000000-0000-4000-8000-000000000001": {
@@ -90,6 +221,40 @@ def create_app(jwks: dict[str, Any]) -> FastAPI:
         }
         for i, pid in enumerate(PRODUCTS, start=1)
     ]
+    warehouses = (
+        [
+            {"id": wid, "code": f"00{i}", "name": name, "wholesale": True}
+            for i, (wid, name) in enumerate(WAREHOUSES_EXT.items(), start=1)
+        ]
+        if extended
+        else [{"id": WAREHOUSE, "code": "001", "name": "Основной", "wholesale": True}]
+    )
+    prices: dict[str, int] = (
+        {P1: 4999000, P2: 125050, P3: 30000}
+        if extended
+        else {pid: 100000 * (i + 1) for i, pid in enumerate(PRODUCTS)}
+    )
+    if extended:
+        products = _extended_products()
+        stock = [
+            _stock_row(P1, W1, "10", "2.5", "7.5"),
+            _stock_row(P1, W2, "3", "0", "3"),
+            _stock_row(P2, W1, "5", "8", "-3"),
+            _stock_row(P3, W3, "4", "1", "3"),
+            _stock_row(P1, W4, "100", "0", "100"),
+        ]
+    else:
+        stock = [
+            {
+                "product_id": p["id"],
+                "warehouse_id": WAREHOUSE,
+                "on_hand": 10,
+                "reserved": 2.5,
+                "available": 7.5,
+            }
+            for p in products
+        ]
+    control: dict[str, Any] = {"order_total_delta": 0}
     orders: dict[str, dict[str, Any]] = {}
     idempotency: dict[str, tuple[bytes, int, dict[str, Any]]] = {}
     app.state.requests = []  # (method, path, headers) — для проверок в тестах
@@ -97,6 +262,10 @@ def create_app(jwks: dict[str, Any]) -> FastAPI:
 
     @app.middleware("http")
     async def guard(request: Request, call_next: Any) -> Response:
+        if extended and request.url.path.startswith("/_"):
+            # Служебные эндпоинты e2e — без токена и без записи в журнал запросов.
+            service: Response = await call_next(request)
+            return service
         app.state.requests.append((request.method, request.url.path, dict(request.headers)))
         if app.state.fail_next:
             status, retry_after = app.state.fail_next.pop(0)
@@ -108,14 +277,15 @@ def create_app(jwks: dict[str, Any]) -> FastAPI:
         token = auth.removeprefix("Bearer ")
         try:
             header = jwt.get_unverified_header(token)
-            if header.get("typ") != "at+jwt" or header.get("kid") not in keys:
+            key = await signing_key(str(header.get("kid", "")))
+            if header.get("typ") != "at+jwt" or key is None:
                 return _problem(401, "unauthenticated", "Неверный заголовок токена")
             claims = jwt.decode(
                 token,
-                keys[header["kid"]],
+                key,
                 algorithms=["RS256"],
-                audience=AUDIENCE,
-                issuer=ISSUER,
+                audience=audience,
+                issuer=issuer,
                 options={"require": ["exp", "iss", "aud"]},
                 leeway=60,
             )
@@ -167,9 +337,8 @@ def create_app(jwks: dict[str, Any]) -> FastAPI:
         return _ok("Organization[]", {"items": [org]})
 
     @app.get("/warehouses")
-    async def warehouses() -> JSONResponse:
-        item = {"id": WAREHOUSE, "code": "001", "name": "Основной", "wholesale": True}
-        return _ok("Warehouse[]", {"items": [item]})
+    async def list_warehouses() -> JSONResponse:
+        return _ok("Warehouse[]", {"items": warehouses})
 
     @app.get("/price-types")
     async def price_types() -> JSONResponse:
@@ -230,6 +399,14 @@ def create_app(jwks: dict[str, Any]) -> FastAPI:
                 "bank_accounts": body.get("bank_accounts", []),
                 "archived": False,
             }
+            if extended:
+                # Всё, что прислал коннектор, — видно в /_state (проверки e2e).
+                new["full_name"] = body.get("full_name") or ""
+                for field in ("ogrn", "legal_address"):
+                    if body.get(field):
+                        new[field] = body[field]
+                if body.get("external_ref"):
+                    new["external_ref"] = body["external_ref"]
             counterparties[new["id"]] = new
             status, result = 201, {"created": True, "counterparty": new}
         idempotency[key] = (raw, status, result)
@@ -261,28 +438,30 @@ def create_app(jwks: dict[str, Any]) -> FastAPI:
     async def list_prices(request: Request) -> JSONResponse:
         if request.query_params.get("price_type_id") != PRICE_TYPE:
             return _problem(404, "not_found", "Вида цен нет")
+        wanted = _csv_param(request, "product_ids")
         rows = [
             {
-                "product_id": p["id"],
+                "product_id": pid,
                 "price_type_id": PRICE_TYPE,
-                "price": _money(100000 * (i + 1)),
+                "price": _money(minor),
                 "effective_at": "2026-12-01T00:00:00+03:00",
             }
-            for i, p in enumerate(products)
+            for pid, minor in prices.items()
+            if not wanted or pid in wanted
         ]
         return _ok("PricePage", _page(rows, request))
 
     @app.get("/stock")
     async def list_stock(request: Request) -> JSONResponse:
+        by_product = _csv_param(request, "product_ids")
+        by_warehouse = _csv_param(request, "warehouse_ids")
+        # По контракту пары с нулём во всех полях не выводятся.
         rows = [
-            {
-                "product_id": p["id"],
-                "warehouse_id": WAREHOUSE,
-                "on_hand": 10,
-                "reserved": 2.5,
-                "available": 7.5,
-            }
-            for p in products
+            r
+            for r in stock
+            if (not by_product or r["product_id"] in by_product)
+            and (not by_warehouse or r["warehouse_id"] in by_warehouse)
+            and any(r[f] != 0 for f in ("on_hand", "reserved", "available"))
         ]
         return _ok("StockPage", _page(rows, request))
 
@@ -312,7 +491,9 @@ def create_app(jwks: dict[str, Any]) -> FastAPI:
                 )
         lines = []
         for n, line in enumerate(body["lines"], start=1):
-            total = round(int(line["unit_price"]["amount"]) * line["quantity"])
+            total = _line_total(
+                int(line["unit_price"]["amount"]), line["quantity"], line.get("discount_percent")
+            )
             lines.append(
                 {
                     "line_number": n,
@@ -325,6 +506,7 @@ def create_app(jwks: dict[str, Any]) -> FastAPI:
                 }
             )
         total = sum(int(line["total"]["amount"]) for line in lines)
+        total += int(control["order_total_delta"])
         order = {
             "id": str(uuid.uuid4()),
             "number": f"УТ-{len(orders) + 1:08d}",
@@ -354,4 +536,122 @@ def create_app(jwks: dict[str, Any]) -> FastAPI:
             return _problem(404, "not_found", "Заказа нет")
         return _ok("Order", orders[oid])
 
+    if extended:
+        _service_endpoints(app, counterparties, orders, products, prices, stock, control)
     return app
+
+
+def _csv_param(request: Request, name: str) -> set[str]:
+    return {v for v in request.query_params.get(name, "").split(",") if v}
+
+
+def _service_endpoints(
+    app: FastAPI,
+    counterparties: dict[str, dict[str, Any]],
+    orders: dict[str, dict[str, Any]],
+    products: list[dict[str, Any]],
+    prices: dict[str, int],
+    stock: list[dict[str, Any]],
+    control: dict[str, Any],
+) -> None:
+    """Служебные эндпоинты e2e: состояние, управление сбоями, отправка событий."""
+
+    @app.get("/_state")
+    async def state() -> JSONResponse:
+        return JSONResponse(
+            {
+                "counterparties": list(counterparties.values()),
+                "orders": list(orders.values()),
+                "requests": [[m, p] for m, p, _ in app.state.requests],
+            }
+        )
+
+    @app.post("/_control")
+    async def control_(request: Request) -> JSONResponse:
+        """Управление: ``fail_next``, ``order_total_delta``, ``reset_requests``, ``stock``
+        (upsert строк остатка ``{product_id, warehouse_id, on_hand, reserved, available}``)."""
+        body = await request.json()
+        if "fail_next" in body:
+            app.state.fail_next = [tuple(x) for x in body["fail_next"]]
+        if "order_total_delta" in body:
+            control["order_total_delta"] = int(body["order_total_delta"])
+        for row in body.get("stock") or []:
+            # Upsert строки остатка; нулевая хранится (её отдаст /_emit), /stock её скрывает.
+            new = _stock_row(
+                str(row["product_id"]),
+                str(row["warehouse_id"]),
+                *(str(row[f]) for f in ("on_hand", "reserved", "available")),
+            )
+            key = (new["product_id"], new["warehouse_id"])
+            stock[:] = [r for r in stock if (r["product_id"], r["warehouse_id"]) != key] + [new]
+        if body.get("reset_requests"):
+            app.state.requests = []
+        return JSONResponse({"ok": True})
+
+    def event_data(body: dict[str, Any]) -> dict[str, Any]:
+        event_type = body["event_type"]
+        if "data" in body:
+            return dict(body["data"])
+        if event_type == "product.updated":
+            return next(p for p in products if p["id"] == body["product_id"])
+        if event_type == "price.updated":
+            pid = body["product_id"]
+            price = body["price"] if "price" in body else _money(prices[pid])
+            return {
+                "product_id": pid,
+                "price_type_id": PRICE_TYPE,
+                "price": price,
+                "effective_at": datetime.now(UTC).isoformat(),
+            }
+        if event_type == "stock.updated":
+            return next(
+                r
+                for r in stock
+                if r["product_id"] == body["product_id"]
+                and r["warehouse_id"] == body["warehouse_id"]
+            )
+        if event_type == "order.status_changed":
+            order = orders[body["order_id"]]
+            from_status, to_status = order["status"], body.get("to_status", "confirmed")
+            order["status"], order["status_1c"] = to_status, STATUS_1C[to_status]
+            return {
+                "order_id": order["id"],
+                "number": order["number"],
+                "from_status": from_status,
+                "to_status": to_status,
+                "status_1c": order["status_1c"],
+                "external_ref": order["external_ref"],
+                "total": order["total"],
+            }
+        raise ValueError(f"_emit: неизвестный event_type {event_type!r}")
+
+    @app.post("/_emit")
+    async def emit(request: Request) -> JSONResponse:
+        body = await request.json()
+        now = datetime.now(UTC).isoformat()
+        event = {
+            "event_id": str(uuid.uuid4()),
+            "event_type": body["event_type"],
+            "occurred_at": now,
+            "committed_at": now,
+            "source": {"infobase_id": INFOBASE_ID, "extension_version": EXTENSION_VERSION},
+            "data": event_data(body),
+        }
+        schema = {
+            "product.updated": "EventProductUpdated",
+            "price.updated": "EventPriceUpdated",
+            "stock.updated": "EventStockUpdated",
+            "order.status_changed": "EventOrderStatusChanged",
+        }[event["event_type"]]
+        found = errors(schema, event)
+        assert not found, f"мок шлёт {schema} не по контракту: {found}"
+        raw = json.dumps(event, ensure_ascii=False).encode()
+        headers = {
+            "Content-Type": "application/json",
+            "X-Signature": _sign(str(body["secret"]), raw),
+            "X-Event-Id": event["event_id"],
+            "X-Event-Type": event["event_type"],
+        }
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(str(body["target_url"]), content=raw, headers=headers)
+        return JSONResponse({"status": response.status_code, "event_id": event["event_id"]})

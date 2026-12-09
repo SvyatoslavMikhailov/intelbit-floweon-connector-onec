@@ -112,7 +112,8 @@ class OneCPlugin(ConnectorPlugin):
     [``warehouse_ids``]); ``order`` (``id`` | ``external_system`` + ``external_id``); ``jwks``.
 
     write: ``counterparty`` (тело ``CounterpartyCreate``) и ``order`` (тело ``OrderCreate``);
-    необязательный ``idempotency_key`` в данных — иначе производный ключ коннектора.
+    необязательный ``idempotency_key`` в данных — иначе производный ключ коннектора; служебные
+    ключи движка (с ``_``) отбрасываются.
     """
 
     manifest = _MANIFEST
@@ -228,6 +229,10 @@ async def _read(c: OneCConnector, entity: str, params: dict[str, Any]) -> list[d
 
 
 async def _write(c: OneCConnector, entity: str, data: dict[str, Any]) -> dict[str, Any]:
+    # Служебные ключи движка Фловеона (`_idempotency_key`, `_mode`, …) — не поля тела 1С.
+    # Ключ движка (instance:step) не переносим: производный ключ коннектора (по
+    # external_ref / налоговой идентификации) не зависит от instance и переживает повтор.
+    data = {k: v for k, v in data.items() if not k.startswith("_")}
     key = data.pop("idempotency_key", None)
     key = str(key) if key else None
     if entity == "counterparty":
