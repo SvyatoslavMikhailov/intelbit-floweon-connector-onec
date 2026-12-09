@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.3.1] — Unreleased
+## [0.3.1] — 2026-12-09
 
 - Исправлено: `OneCPlugin.write` отбрасывает служебные ключи движка Фловеона (`_idempotency_key`,
   `_mode` и любые с `_`). Раньше запись `counterparty` / `order` из workflow падала валидацией тела
