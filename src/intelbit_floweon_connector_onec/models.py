@@ -84,7 +84,6 @@ class PriceType(_Response):
     name: str
     currency: Currency
     vat_included: bool | None = None
-    base: bool = False
 
 
 class BankAccount(BaseModel):
@@ -110,7 +109,8 @@ class Counterparty(_Response):
     name: str
     full_name: str = ""
     legal_form: LegalForm
-    tax_identity: TaxIdentity
+    # null (0.5.0): в 1С нет налоговой идентификации — такого контрагента поиск не находит.
+    tax_identity: TaxIdentity | None
     ogrn: str | None = None
     legal_address: str | None = None
     bank_accounts: list[BankAccount] = Field(default_factory=list)
@@ -207,7 +207,8 @@ class OrderCreate(_Request):
 
 class OrderLine(_Response):
     line_number: int
-    product_id: Uuid
+    # null (0.5.0): номенклатура не заполнена в заказе из интерфейса 1С.
+    product_id: Uuid | None
     quantity: Decimal
     unit_price: Money
     discount_percent: Decimal
@@ -223,8 +224,9 @@ class Order(_Response):
     posted: bool = False
     status: OrderStatus
     status_1c: str
-    organization_id: Uuid
-    counterparty_id: Uuid
+    # null (0.5.0): не заполнены в заказе из интерфейса 1С; у заказов API заполнены всегда.
+    organization_id: Uuid | None
+    counterparty_id: Uuid | None
     partner_id: Uuid | None = None
     agreement_id: Uuid | None = None
     warehouse_id: Uuid | None = None
@@ -241,6 +243,52 @@ class OrderResult(_Response):
 
     created: bool
     order: Order
+
+
+class CompatibilityStatus(StrEnum):
+    verified = "проверено"
+    newer = "версия новее проверенной"
+    unverified = "версия не проверена"
+    unsupported = "не поддерживается"
+
+
+class InfobaseState(StrEnum):
+    ok = "ok"
+    moved_or_copied = "moved_or_copied"
+
+
+class ConfigurationInfo(_Response):
+    name: str
+    synonym: str
+    release: str
+
+
+class Capability(_Response):
+    name: str
+    available: bool
+    read: bool
+    write: bool
+
+
+class ApisInfo(_Response):
+    portal: bool
+    integration: bool
+
+
+class SystemInfo(_Response):
+    """``GET /system/info`` (с 0.2.0): совместимость, возможности, идентификатор, состояние базы."""
+
+    configuration: ConfigurationInfo
+    platform: str
+    profile: str
+    extension_version: str
+    # Строкой, не перечислением: незнакомый статус (1С новее коннектора) разбирает health_check.
+    status: str
+    capabilities: list[Capability]
+    apis: ApisInfo
+    infobase_id: Uuid
+    # Строкой по той же причине: незнакомое состояние — «база не готова».
+    infobase_state: str
 
 
 class EventSource(_Response):

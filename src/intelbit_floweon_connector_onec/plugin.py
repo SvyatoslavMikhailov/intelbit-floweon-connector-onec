@@ -25,7 +25,9 @@ from pydantic import BaseModel
 
 from intelbit_floweon_connector_onec import __version__
 from intelbit_floweon_connector_onec.connector import OneCConnector
+from intelbit_floweon_connector_onec.exceptions import OneCApiError
 from intelbit_floweon_connector_onec.models import (
+    CompatibilityStatus,
     CounterpartyCreate,
     ExternalRef,
     IntegrationEvent,
@@ -33,6 +35,7 @@ from intelbit_floweon_connector_onec.models import (
     PriceUpdated,
     ProductUpdated,
     StockUpdated,
+    SystemInfo,
     TaxIdentity,
 )
 from intelbit_floweon_connector_onec.webhooks import SUPPORTED_EVENTS, WebhookSignatureError
@@ -142,9 +145,20 @@ class OneCPlugin(ConnectorPlugin):
         await self._connector.aclose()
 
     async def health_check(self) -> PluginHealth:
-        # Конфиг проверен в конструкторе. Проверка базы 1С (служебный /system/info) — когда он
-        # начнёт принимать токен интеграционного API.
-        return PluginHealth(healthy=True)
+        """Вердикт по ``GET /system/info`` — одна попытка, в бюджете проверки ядра.
+
+        Ответ без вердикта (сбой сети, 401/403, 404, 503 без ``extensions.reason``, тело не по
+        контракту) — исключение: SDK отдаёт его ядру как ``health_check_failed``, и ядро не ставит
+        и не снимает заслон пресета по догадке.
+        """
+        try:
+            info = await self._call(lambda c: c.get_system_info(retry=False))
+        except OneCApiError as exc:
+            blocked = _not_ready(exc)
+            if blocked is None:
+                raise
+            return blocked
+        return _verdict(info)
 
     # --- read / write (ConnectorPlugin) ---------------------------------- #
 
@@ -179,6 +193,74 @@ class OneCPlugin(ConnectorPlugin):
     async def _call(self, operation: Callable[[OneCConnector], Awaitable[_T]]) -> _T:
         async with self._connector.session() as connector:
             return await operation(connector)
+
+
+_STATUS_LEVEL = {
+    CompatibilityStatus.verified: ("ok", ""),
+    CompatibilityStatus.newer: ("warning", "compatibility_newer"),
+    CompatibilityStatus.unverified: ("warning", "compatibility_unverified"),
+    CompatibilityStatus.unsupported: ("blocked", "compatibility_unsupported"),
+}
+# 503 c extensions.reason: база не готова до действия администратора 1С (Retry-After: 300).
+_NOT_READY = {
+    "api_disabled": "интеграционный API выключен в настройках расширения",
+    "not_configured": "интеграционный API не настроен (issuer, audience, адрес JWKS)",
+    "infobase_moved": "база перемещена или скопирована — нужно решение администратора 1С",
+}
+
+
+def _not_ready(exc: OneCApiError) -> PluginHealth | None:
+    """503 с ``extensions.reason`` — ``blocked``; остальные ошибки вердикта не дают."""
+    reason = exc.extensions.get("reason") if exc.status == 503 else None
+    if not isinstance(reason, str) or not reason:
+        return None
+    # Перечень причин открытый (контракт): незнакомая — тоже «база не готова».
+    code = reason if reason in _NOT_READY else "upstream_not_ready"
+    message = _NOT_READY.get(reason) or f"1С: база не готова (reason={reason[:64]!r})"
+    return PluginHealth(
+        healthy=False,
+        message=message,
+        level="blocked",
+        reasons=[{"code": code, "message": message}],
+    )
+
+
+def _verdict(info: SystemInfo) -> PluginHealth:
+    """Сведения о базе → уровень: статус совместимости и состояние базы."""
+    reasons: list[dict[str, str]] = []
+    try:
+        level, code = _STATUS_LEVEL[CompatibilityStatus(info.status)]
+    except ValueError:
+        # Статус не из контракта (1С новее коннектора) — fail-closed.
+        level, code = "blocked", "compatibility_unknown"
+    if code:
+        reasons.append({"code": code, "message": f"совместимость релиза: {info.status}"})
+    if info.infobase_state != "ok":
+        level = "blocked"
+        reasons.append(
+            {
+                "code": "infobase_moved",
+                "message": f"состояние базы {info.infobase_state}: {_NOT_READY['infobase_moved']}",
+            }
+        )
+    capabilities = {
+        cap.name: {
+            "available": cap.available and cap.read,
+            "reason": "" if cap.available and cap.read else "нет нужных объектов или полей в 1С",
+        }
+        for cap in info.capabilities
+    }
+    message = (
+        f"{info.configuration.name} {info.configuration.release}, "
+        f"intelbit_1C {info.extension_version}, база {info.infobase_id}"
+    )
+    return PluginHealth(
+        healthy=level != "blocked",
+        message=message,
+        level=level,
+        reasons=reasons,
+        capabilities=capabilities,
+    )
 
 
 async def _read(c: OneCConnector, entity: str, params: dict[str, Any]) -> list[dict[str, Any]]:

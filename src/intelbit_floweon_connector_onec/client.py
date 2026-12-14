@@ -115,8 +115,14 @@ class IntegrationApiClient:
             await self._client.aclose()
             self._client = None
 
-    async def get(self, path: str, params: Mapping[str, str] | None = None) -> dict[str, Any]:
-        return await self._request("GET", path, params=params)
+    async def get(
+        self, path: str, params: Mapping[str, str] | None = None, *, retry: bool = True
+    ) -> dict[str, Any]:
+        """GET; ``retry=False`` — одна попытка (проверка здоровья укладывается в бюджет ядра)."""
+        _, data = await self._request_with_status(
+            "GET", path, params=params, attempts=_MAX_ATTEMPTS if retry else 1
+        )
+        return data
 
     async def post(
         self, path: str, body: Mapping[str, Any], idempotency_key: str
@@ -127,12 +133,6 @@ class IntegrationApiClient:
         )
         return status, data
 
-    async def _request(
-        self, method: str, path: str, params: Mapping[str, str] | None = None
-    ) -> dict[str, Any]:
-        _, data = await self._request_with_status(method, path, params=params)
-        return data
-
     async def _request_with_status(
         self,
         method: str,
@@ -140,9 +140,10 @@ class IntegrationApiClient:
         params: Mapping[str, str] | None = None,
         content: bytes | None = None,
         idempotency_key: str | None = None,
+        attempts: int = _MAX_ATTEMPTS,
     ) -> tuple[int, dict[str, Any]]:
         last_error: OneCApiError | None = None
-        for attempt in range(_MAX_ATTEMPTS):
+        for attempt in range(attempts):
             if attempt:
                 delay = min(2.0 ** (attempt - 1), _BACKOFF_MAX_SEC)
                 if last_error is not None and last_error.retry_after is not None:

@@ -12,6 +12,7 @@ from intelbit_floweon_connector_onec.models import (
     OrderCreate,
     OrderLineCreate,
     Product,
+    SystemInfo,
     TaxIdentity,
 )
 from intelbit_floweon_connector_onec.webhooks import WebhookPayloadError, WebhookSignatureError
@@ -31,6 +32,7 @@ __all__ = [
     "OrderCreate",
     "OrderLineCreate",
     "Product",
+    "SystemInfo",
     "TaxIdentity",
     "WebhookPayloadError",
     "WebhookSignatureError",
