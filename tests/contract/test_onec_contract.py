@@ -69,7 +69,7 @@ async def test_reference_data(setup: tuple[OneCConnector, Any]) -> None:
     connector, _ = setup
     assert [o.id for o in await connector.list_organizations()] == [ORG]
     assert (await connector.list_warehouses())[0].wholesale is True
-    assert (await connector.list_price_types())[0].base is True
+    assert (await connector.list_price_types())[0].currency == "RUB"
 
 
 async def test_products_full_export_by_cursor(setup: tuple[OneCConnector, Any]) -> None:

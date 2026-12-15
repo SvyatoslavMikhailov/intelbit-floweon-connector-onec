@@ -34,6 +34,7 @@ from intelbit_floweon_connector_onec.models import (
     PriceType,
     Product,
     StockRow,
+    SystemInfo,
     TaxIdentity,
     Warehouse,
     request_body,
@@ -138,6 +139,16 @@ class OneCConnector:
     def jwks(self) -> dict[str, Any]:
         """JWKS для 1С: среда Фловеона отдаёт его по адресу из настроек доверия 1С."""
         return self._signer.jwks()
+
+    # --- Сведения о базе ---------------------------------------------------------------
+
+    async def get_system_info(self, *, retry: bool = True) -> SystemInfo:
+        """Совместимость, возможности, идентификатор и состояние базы (``GET /system/info``).
+
+        Отвечает 200 и у перемещённой или скопированной базы; выключенный или не настроенный API
+        — ``OneCApiError`` 503 с ``extensions.reason``.
+        """
+        return SystemInfo.model_validate(await self._api.get("/system/info", retry=retry))
 
     # --- Справочные данные -------------------------------------------------------------
 
@@ -245,7 +256,21 @@ class OneCConnector:
                     "bad_response",
                     "duplicate_external_ref без корректного extensions.order_id",
                 ) from exc
-            return OrderResult(created=False, order=await self.get_order(order_id))
+            try:
+                existing = await self.get_order(order_id)
+            except OneCApiError as lookup:
+                if lookup.status != 404:
+                    raise
+                # 0.5.0: заказ есть, но выведен из интеграции (валюта без кода ISO 4217) — ссылка
+                # занята, новый заказ 1С не создаст; разбирается в 1С.
+                raise OneCApiError(
+                    exc.status,
+                    "duplicate_external_ref",
+                    exc.title,
+                    "Заказ по external_ref есть в 1С, но выведен из интеграции — разобрать в 1С",
+                    exc.extensions,
+                ) from lookup
+            return OrderResult(created=False, order=existing)
         return OrderResult(created=True, order=Order.model_validate(data))
 
     # --- События 1С --------------------------------------------------------------------

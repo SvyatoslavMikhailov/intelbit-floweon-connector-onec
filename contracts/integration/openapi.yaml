@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: intelbit_1C — интеграционный API
-  version: "0.1.0"
+  version: "0.5.0"
   summary: Контракт между расширением intelbit_1C и шиной Интелбит.Фловеон (коннектор intelbit-floweon-connector-onec).
   description: |
     Интеграционный API общего расширения 1С линейки. Потребитель — коннектор
@@ -19,15 +19,24 @@ info:
 
     - **Публикация.** Отдельный HTTP-сервис расширения, корень `/hs/intelbit-1c-integration`, все пути — с `/v1`.
     - **Включение.** Отдельный выключатель в настройках расширения. Выключенный API на любой путь отвечает
-      `503 upstream_unavailable` с `Retry-After: 300` до чтения тела и проверки токена. Состояние —
-      `apis.integration` в `/system/info`.
+      `503 upstream_unavailable` с `Retry-After: 300` и `extensions.reason = api_disabled` до чтения тела и
+      проверки токена. Включённый, но не настроенный (нет issuer, audience или адреса JWKS) — так же, до токена,
+      с `extensions.reason = not_configured`. Состояние — `apis.integration` в `/system/info`.
+    - **Идентификатор и состояние базы.** При первом включении API база получает идентификатор (`infobase_id`
+      в `/system/info` и в `source` событий). Первый допущенный запрос запоминает окружение базы (расположение
+      базы, у файловой — и компьютер). Окружение изменилось — база перемещена или скопирована: после проверки
+      токена и отпечатка любой путь, кроме `/system/info`, отвечает `503 upstream_unavailable` с
+      `Retry-After: 300` и `extensions.reason = infobase_moved`, события не отправляются. `/system/info`
+      отвечает 200 с `infobase_state = moved_or_copied`. Администратор 1С решает: перенос (идентификатор
+      сохраняется) или копия (новый идентификатор, адрес и секрет приёмника событий очищаются).
     - **Аутентификация.** `Authorization: Bearer <JWT>`, RS256, `typ=at+jwt`, `kid` обязателен, `scope` —
       строка со скопом `integration.sync`. Без скопа — `403 forbidden`. Basic-аутентификации нет.
       Токен выпускает и подписывает сам Фловеон: свой ключ, JWKS — на адресе Фловеона.
       1С проверяет токен по отдельным настройкам доверия интеграционного API (issuer, audience, адрес JWKS),
       независимой от портальной. Сервер авторизации у клиента не нужен.
     - **mTLS** — как у портального API: отпечаток из `X-Client-Cert-Fingerprint` сверяется со списком
-      зарегистрированных сертификатов в 1С.
+      зарегистрированных сертификатов в 1С; сертификат регистрируется для интеграционного API отдельно от
+      портального. Нет заголовка, отпечаток не зарегистрирован или зарегистрирован для другого API — `403 forbidden`.
     - **Идемпотентность.** Каждая мутация — с `Idempotency-Key` (UUID). Повтор с тем же ключом и телом —
       сохранённый ответ (TTL 24 ч, только ответы 2xx); тот же ключ с другим телом — `409 conflict`.
     - **Совместимость.** Запись проходит проверку совместимости расширения: не хватает возможности
@@ -35,7 +44,8 @@ info:
       возможностей в `extensions.missing_capabilities`. Чтение работает на любом поддерживаемом релизе.
     - **Ответы.** `application/json; charset=utf-8`, `X-Request-Id`, `traceparent`; `ETag W/"…"` на `200 GET`,
       `If-None-Match` → `304`. Ошибки — `application/problem+json` (RFC 7807, схема `Problem`); текст исключений
-      1С в `detail` не попадает, только в журнал регистрации.
+      1С в `detail` не попадает, только в журнал регистрации. `type` — адрес вида
+      `https://errors.intelbit.ru/1c/<code>`, непрозрачный: ветвиться по `code`.
     - **Идентификаторы** — UUID ссылок 1С (`УникальныйИдентификатор()`). Деньги — `Money` (минорные единицы
       строкой, ISO 4217). Количества — JSON-число, может быть дробным.
     - **Пагинация** — `cursor` + `limit`, ответ `{items, next_cursor}`; `next_cursor = null` — конец выборки.
@@ -55,6 +65,27 @@ info:
     интеграция). Событие ставится отдельно каждому включённому получателю, которому нужен этот тип; статус,
     повторы и склейка у каждого получателя свои. Адрес приёмника и секрет подписи Фловеона — отдельные
     настройки расширения, независимые от портальных; недоступный портал не задерживает события Фловеону.
+
+    Постановка и отправка (с 0.5.0, по реализации):
+    - Событие Фловеону ставится, только пока интеграционный API включён; выключенный API событий не копит.
+      Включение API события за прошедшее время не досылает — начальная загрузка идёт чтением API.
+    - База перемещена или скопирована (`infobase_state = moved_or_copied`): события ставятся, но не
+      отправляются, пока администратор 1С не решит. Решение «копия» удаляет все неотправленные события
+      Фловеона этой базы (они принадлежат исходной базе); решение «перенос» — отправка продолжается.
+    - Запрос идёт ровно на адрес приёмника: путь адреса — путь запроса, к нему ничего не добавляется (адрес без
+      пути — `/`). Тип события — в заголовке `X-Event-Type` и в `event_type` тела.
+    - `committed_at` — с миллисекундами (`…T12:00:00.123Z`); `occurred_at` — момент постановки (секунды).
+    - Изменения, вступающие в силу позже (цена или ставка НДС с будущим периодом), дают событие на момент
+      вступления: оно лежит в очереди до этого момента (UTC) и уходит с данными на момент отправки. Для таких
+      событий регламентное задание отправки должно быть включено.
+    - Объект ключа удалён из базы до отправки (товар, заказ) — событие не отправляется: в журнале событий оно
+      получает статус ошибки с причиной; пометка удаления — обычное событие (`archived: true` у товара,
+      статус `cancelled` у заказа).
+    - Ограничения 0.5.0. Цены и ставки НДС с будущим периодом, записанные до включения API (или до решения
+      «копия»), события на момент вступления не дают — после включения перечитать `/prices` к дате вступления.
+      `price.updated` ставится на каждую пару «товар — вид цены» без порога: массовая переоценка даёт столько же
+      событий, и очередь разбирается по 100 за проход (смена статуса заказа может прийти с задержкой). Журнал
+      событий в 1С чистится не быстрее 1000 записей в сутки.
   contact:
     name: Команда Интелбит
     url: https://intelbit.ru
@@ -68,6 +99,8 @@ servers:
     description: Локальный мок (Prism)
 
 tags:
+  - name: System
+    description: Сведения о базе, совместимости и состоянии (с 0.2.0).
   - name: Reference
     description: Справочные данные для потоков — организации, склады, виды цен.
   - name: Counterparties
@@ -83,12 +116,37 @@ security:
   - bearerAuth: []
 
 paths:
+  /system/info:
+    get:
+      operationId: getSystemInfo
+      tags: [System]
+      summary: Сведения о базе, совместимости и состоянии
+      description: |
+        Конфигурация и релиз, статус совместимости, возможности, включённые API, идентификатор и состояние базы.
+        Отвечает 200 и при перемещённой или скопированной базе (`infobase_state = moved_or_copied`): по этому
+        ответу коннектор решает, готова ли база. Выключенный или не настроенный API — 503, как на любом пути.
+      responses:
+        "200":
+          description: Сведения
+          headers:
+            ETag: { $ref: "#/components/headers/ETag" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SystemInfo" }
+        "304": { $ref: "#/components/responses/NotModified" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/InternalError" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
   /organizations:
     get:
       operationId: listOrganizations
       tags: [Reference]
       summary: Организации базы
-      description: Собственные организации (не группы, без пометки удаления). Нужны для заказа.
+      description: |
+        Собственные организации (не группы, без пометки удаления). Нужны для заказа.
+        Организации без ИНН (налоговой идентификации) в список не входят.
       responses:
         "200":
           description: Список организаций
@@ -142,7 +200,7 @@ paths:
       operationId: listPriceTypes
       tags: [Reference]
       summary: Виды цен
-      description: Все виды цен базы без пометки удаления; базовый для портала отмечен `base`.
+      description: Все виды цен базы (не группы, без пометки удаления); вид цены, у валюты которого нет кода ISO 4217, не выводится.
       responses:
         "200":
           description: Список видов цен
@@ -169,11 +227,18 @@ paths:
       tags: [Counterparties]
       summary: Контрагенты — выгрузка или поиск по налоговой идентификации
       description: |
-        Без `tax_id` — постраничная выгрузка всех контрагентов (без пометки удаления, не группы).
-        С `country` и `tax_id` (и `kpp`, если есть) — поиск: все контрагенты с этой идентификацией,
-        обычно ноль или один. Больше одного — дубли в 1С, решает потребитель (пресет ставит задачу).
-        Поиск учитывает страну: для `RU` сравнивается ИНН, для других стран — налоговый номер
-        (в портальном API страна пока не учитывается).
+        Без `tax_id` — постраничная выгрузка всех контрагентов (без пометки удаления, не группы), в том числе
+        без налоговой идентификации (`tax_identity: null`).
+        С `country` и `tax_id` (и `kpp`, если есть) — поиск: все контрагенты с этой идентификацией (без пометки
+        удаления), обычно ноль или один. Больше одного — дубли в 1С, решает потребитель (пресет ставит задачу).
+        Поиск учитывает страну: для `RU` сравнивается ИНН, для других стран — налоговый номер (пустой налоговый
+        номер — ИНН); пустая страна в 1С — `RU` (в портальном API страна пока не учитывается).
+        КПП сравнивается, только когда он есть и в запросе, и у контрагента в 1С: точное совпадение КПП —
+        в приоритете; нет точного — контрагенты этого ИНН с пустым КПП (КПП не по шаблону считается пустым);
+        КПП в 1С другой — не найден. Для ИНН из 12 цифр (ИП, физлицо) КПП не учитывается.
+        Без `kpp` — все контрагенты с этим ИНН, с любым КПП. `kpp` при `country` не `RU`, `tax_id` без
+        `country` или `country` без `tax_id` — `400 invalid_request`.
+        Идентификация из выдачи (`tax_identity`) находит этого же контрагента поиском.
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
@@ -214,7 +279,23 @@ paths:
 
         Всё создаётся в одной транзакции: при ошибке в базе не остаётся ни партнёра, ни контрагента.
         Повтор с тем же `Idempotency-Key` и телом возвращает сохранённый ответ, даже если контрагента
-        с тех пор изменили.
+        с тех пор изменили. Одновременные запросы с одной `tax_identity` и разными ключами выполняются по
+        очереди: создаёт контрагента только первый, остальные получают `200`.
+
+        Отказы до записи (с 0.4.0):
+        - `400 invalid_request` (`extensions.field`): тело не по схеме; `tax_identity` не находится поиском
+          (`tax_id` пуст, с пробелами по краям; для `RU` — не 10 или 12 цифр; `kpp` не у ИНН юрлица);
+          `legal_form` не соответствует ИНН (10 цифр — `legal_entity`, 12 — `individual_entrepreneur` или
+          `individual`, страна не `RU` — `foreign`); `tax_id` длиннее налогового номера 1С (страна не `RU`,
+          в УТ 11.5 — 50 символов); страны или валюты счёта нет в 1С;
+        - `404 not_found` — `partner_id` передан, но такого партнёра нет;
+        - `422 invalid_request` (`extensions.field`): партнёр `partner_id` помечен на удаление или не отмечен
+          как клиент; в 1С партнёры используются как контрагенты, а у партнёра `partner_id` уже есть контрагент;
+          БИК счёта не найден в классификаторе банков 1С и нет `bank_name`; в 1С включены группы доступа
+          партнёров, `partner_id` нет и не задана группа доступа партнёра при автоматическом создании;
+          с этой налоговой идентификацией в 1С есть только контрагенты без партнёра (`extensions.field =
+          tax_identity`; их не отдают и операции чтения) — партнёра указывают в 1С, повтор найдёт контрагента;
+        - `422 write_not_allowed` — слой совместимости.
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
@@ -232,8 +313,10 @@ paths:
           description: Контрагент создан
           headers:
             Location:
-              description: Путь созданного контрагента.
-              schema: { type: string }
+              description: |
+                Абсолютный путь созданного контрагента на сервере публикации (RFC 3986, без схемы и хоста):
+                путь публикации, затем `/hs/intelbit-1c-integration/v1/counterparties/{id}`.
+              schema: { type: string, examples: ["/ut11/hs/intelbit-1c-integration/v1/counterparties/3931f6d3-785b-11df-b33a-0011955cba6b"] }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CounterpartyResult" }
@@ -328,9 +411,10 @@ paths:
       tags: [Catalog]
       summary: Цены по виду цен
       description: |
-        Действующие на сегодня цены одного вида цен (срез последних), за единицу хранения товара,
-        без характеристик, серий и упаковок — как базовая цена портального API. Товар без цены
-        этого вида в выдачу не попадает.
+        Действующие на момент запроса цены одного вида цен (срез последних), без характеристик и серий —
+        как базовая цена портального API. Цена за единицу хранения товара: цена, заданная за упаковку,
+        делится на коэффициент упаковки товара и округляется до копеек. Товар без цены этого вида
+        (или с ценой 0 и меньше) в выдачу не попадает. Вид цены, которого нет в `/price-types`, — `404`.
       parameters:
         - name: price_type_id
           in: query
@@ -364,7 +448,8 @@ paths:
       description: |
         Остатки на текущий момент по парам товар+склад. Расчёт — тот же, что у портального API
         и события `stock.updated`: `available = on_hand − reserved` (в УТ 11.5 — `ВНаличии − КОтгрузке`
-        регистра `ТоварыНаСкладах`). Пары с нулём во всех полях не выводятся.
+        регистра `ТоварыНаСкладах`). Пары с нулём во всех полях не выводятся. Склады — те же, что в
+        `GET /warehouses`: остатки групп складов и складов с пометкой удаления не выводятся.
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
@@ -398,7 +483,7 @@ paths:
       description: |
         Поиск заказов клиента, созданных по объекту внешней системы (`external_ref`). Нужен потребителю,
         чтобы после сбоя узнать, создан ли уже заказ по сделке, не полагаясь на ключ идемпотентности
-        (его срок — 24 ч). Обычно ноль или один заказ.
+        (его срок — 24 ч). Обычно ноль или один заказ; ссылки на физически удалённые заказы пропускаются.
       parameters:
         - name: external_system
           in: query
@@ -433,16 +518,33 @@ paths:
         Создаёт документ «Заказ клиента» (Q-3) и записывает его без проведения, со статусом «Не согласован»:
         согласование, обеспечение и проведение — работа менеджера в 1С.
 
-        - Клиент — партнёр контрагента `counterparty_id`; соглашение — `agreement_id` или действующее
-          соглашение партнёра (типовое, если индивидуального нет); не нашлось — `422 invalid_request`.
+        - Клиент — партнёр контрагента `counterparty_id`; у контрагента может не быть налоговой
+          идентификации. Соглашение — `agreement_id`; без поля — соглашение, которое 1С подставляет новому
+          заказу партнёра (единственное подходящее: индивидуальное или типовое); не подставилось (подходящих
+          нет или их несколько, например у только что созданного партнёра) — соглашение интеграции по
+          умолчанию из настроек расширения; оно не задано или не действует для партнёра — `422 invalid_request`
+          (`extensions.field = agreement_id`). Соглашения с клиентами в 1С выключены — заказ без соглашения.
+        - Отказы `422 invalid_request` (`extensions.field`) до записи: контрагент или организация помечены на
+          удаление; партнёр контрагента не клиент; соглашение помечено, не действует, вне срока или
+          индивидуальное другого партнёра; организация или валюта заказа не совпадают с заполненными в
+          соглашении; ручные скидки в 1С выключены, а `discount_percent` больше 0.
+        - Отказ `400 invalid_request` (`extensions.field = lines[i].quantity`): количество не помещается в
+          количество 1С без округления (в УТ 11.5 — не больше 3 знаков после запятой и 12 до).
+        - Условия заказа (договор, склад, график оплаты, налогообложение) — из соглашения заказа; ставка НДС
+          строки — на желаемую дату отгрузки, если она не раньше даты заказа.
         - Цены строк — из тела (`unit_price`), скидка — ручная в процентах. НДС, итоги строк и документа
           считает 1С по своим правилам и возвращает в ответе: сравнить с суммой сделки — дело потребителя
           (правило пресета «сумма 1С ≠ сумме сделки → задача»).
         - `external_ref` сохраняется в заказе (в УТ 11.5 — «Номер по данным клиента» и «Дата по данным
           клиента» или реквизит расширения) и ищется `findOrders`.
         - Заказ с тем же `external_ref` уже есть — `409 duplicate_external_ref`, `extensions.order_id` — его
-          UUID. Потребитель берёт этот заказ (`getOrder`) вместо нового. `409 conflict` — только
-          `Idempotency-Key` с другим телом.
+          UUID (в том числе заказ, помеченный на удаление). Потребитель берёт этот заказ (`getOrder`) вместо
+          нового. Заказ по ссылке удалён из базы физически — ссылка считается свободной, создаётся новый заказ.
+          Если `getOrder` по этому `order_id` отвечает `404`, заказ в 1С есть, но выведен из интеграции (валюта
+          заказа сменена в 1С на валюту без буквенного кода ISO 4217): ссылка занята, новый заказ не создаётся —
+          разбирается в 1С.
+          Одновременные запросы с одним `external_ref` и разными ключами выполняются по очереди: создаёт
+          заказ только первый. `409 conflict` — только `Idempotency-Key` с другим телом.
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
@@ -455,8 +557,10 @@ paths:
           description: Заказ создан
           headers:
             Location:
-              description: Путь созданного заказа.
-              schema: { type: string }
+              description: |
+                Абсолютный путь созданного заказа на сервере публикации (RFC 3986, без схемы и хоста): путь
+                публикации, затем `/hs/intelbit-1c-integration/v1/orders/{id}`.
+              schema: { type: string, examples: ["/ut11/hs/intelbit-1c-integration/v1/orders/ffa7d38f-f6fb-11f1-9a7e-927abee748ad"] }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Order" }
@@ -478,7 +582,11 @@ paths:
       operationId: getOrder
       tags: [Orders]
       summary: Заказ клиента по UUID
-      description: Заказ с итогами и статусом по расчёту 1С.
+      description: |
+        Заказ с итогами и статусом по расчёту 1С. С 0.5.0: заказ в валюте без буквенного кода ISO 4217 (например,
+        «у.е.») для интеграции не существует — 404, в `findOrders` не выводится, `order.status_changed` по нему не
+        приходит (в журнале регистрации 1С — предупреждение). У заказа из интерфейса 1С могут быть не заполнены
+        организация, контрагент, соглашение, склад и номенклатура строки — эти поля тогда null.
       parameters:
         - $ref: "#/components/parameters/Id"
       responses:
@@ -504,7 +612,13 @@ webhooks:
       summary: Товар изменён (поток N)
       description: |
         Запись элемента номенклатуры: создание, изменение реквизитов из `Product`, пометка удаления
-        (`archived: true`).
+        (`archived: true`). С 0.5.0 — и запись ставки НДС номенклатуры (`vat_rate`): по каждому товару набора
+        сразу, а ставка с будущим периодом — ещё и событием на момент вступления. Группы номенклатуры событий
+        не дают. Ключ склейки — `product_id`; `data` — `Product`, как в ответе `getProduct` на момент отправки.
+
+        Ограничение 0.5.0: `vat_rate` товара без своей ставки берётся из основной ставки НДС страны, а ставка
+        действует в своих сроках. Смена основной ставки и наступление начала или конца срока действия ставки
+        событий не дают — после такой смены потребитель перечитывает `/products`.
       parameters:
         - $ref: "#/components/parameters/XSignature"
         - $ref: "#/components/parameters/XEventId"
@@ -526,6 +640,13 @@ webhooks:
       description: |
         Запись цены товара по виду цен. В отличие от портального события, приходит для каждого вида цен
         (`price_type_id`), а не только для базового. `price = null` — цены этого вида у товара больше нет.
+
+        С 0.5.0, по реализации: только виды цен из `/price-types` (вид вне списка, в том числе помеченный на
+        удаление, событий не даёт); только цены без характеристики, серии и упаковки ценообразования — те же
+        строки, что отдаёт `/prices`. Ключ склейки — пара `product_id` + `price_type_id`. `data` — строка `/prices`
+        этой пары на момент отправки; строки нет (цена снята, цена ≤ 0, вид цен удалён) — `price` и
+        `effective_at` равны `null`. Цена с будущим периодом — событие на момент вступления (`effective_at`,
+        UTC); прежняя цена, снятая той же записью, — событие сразу.
       parameters:
         - $ref: "#/components/parameters/XSignature"
         - $ref: "#/components/parameters/XEventId"
@@ -544,6 +665,11 @@ webhooks:
       operationId: onStockUpdated
       tags: [Stock]
       summary: Остаток изменён (поток O)
+      description: |
+        С 0.5.0, по реализации: движение остатков товара на складе — по всем складам `/warehouses` (не только
+        оптовым, в отличие от портального события). Ключ склейки — пара `product_id` + `warehouse_id`; при
+        перезаписи или отмене проведения документа событие получают и пары прежних движений. `data` — `StockRow`
+        на момент отправки; остатка не стало — строка с нулями (`on_hand`, `reserved`, `available` = 0), не `null`.
       parameters:
         - $ref: "#/components/parameters/XSignature"
         - $ref: "#/components/parameters/XEventId"
@@ -565,7 +691,13 @@ webhooks:
       description: |
         Смена статуса заказа клиента по общему правилу расширения, как в портальном событии.
         Приходит для всех заказов базы, не только созданных через API; у созданных через API заполнен
-        `external_ref`.
+        `external_ref`. Статус может вернуться к прежнему до отправки события (A → B → A): событие всё равно
+        приходит, и `from_status` может совпасть с `to_status` — потребитель сверяет `to_status` со своим
+        состоянием.
+
+        С 0.5.0, по реализации: ключ склейки — `order_id`. `from_status` — статус до первой смены, попавшей в
+        событие (`null` — событие о создании заказа); остальные поля — как в ответе `getOrder` на момент отправки
+        (`to_status` = `status`, `external_ref` — внешняя ссылка заказа, если есть).
       parameters:
         - $ref: "#/components/parameters/XSignature"
         - $ref: "#/components/parameters/XEventId"
@@ -676,7 +808,9 @@ components:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     Forbidden:
-      description: Нет скопа `integration.sync` или отпечаток mTLS не зарегистрирован (Problem, code `forbidden`).
+      description: |
+        Нет скопа `integration.sync`, нет заголовка `X-Client-Cert-Fingerprint`, отпечаток mTLS не
+        зарегистрирован или зарегистрирован не для интеграционного API (Problem, code `forbidden`).
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -709,8 +843,11 @@ components:
           schema: { $ref: "#/components/schemas/Problem" }
     UpstreamUnavailable:
       description: |
-        API выключен в настройках (`Retry-After: 300`) или JWKS недоступен (`Retry-After: 60`)
-        (Problem, code `upstream_unavailable`).
+        Problem, code `upstream_unavailable`. Причина — `extensions.reason`: `api_disabled` — API выключен,
+        `not_configured` — API не настроен, `infobase_moved` — база перемещена или скопирована (все три —
+        `Retry-After: 300`, повтор не поможет до действия администратора 1С). Без `extensions.reason` — временный
+        сбой, например JWKS недоступен (`Retry-After: 60`). Перечень причин может расширяться: незнакомую
+        причину обрабатывать как «база не готова».
       headers:
         Retry-After: { $ref: "#/components/headers/RetryAfter" }
       content:
@@ -797,9 +934,6 @@ components:
         vat_included:
           type: [boolean, "null"]
           description: Цена включает НДС; `null` — конфигурация не хранит признак.
-        base:
-          type: boolean
-          description: Это базовый вид цены из настроек расширения.
 
     BankAccount:
       type: object
@@ -827,13 +961,25 @@ components:
         name: { type: string, description: Рабочее наименование. }
         full_name: { type: string, description: Полное (юридическое) наименование. }
         legal_form: { $ref: "#/components/schemas/LegalForm" }
-        tax_identity: { $ref: "#/components/schemas/TaxIdentity" }
-        ogrn: { type: [string, "null"], pattern: "^([0-9]{13}|[0-9]{15})$" }
+        tax_identity:
+          description: |
+            `null` — в 1С нет налоговой идентификации (для `RU` — пустой ИНН, для других стран — пустые
+            налоговый номер и ИНН) или у страны регистрации нет кода ISO 3166-1 alpha-2 (такого контрагента
+            поиск не находит). Страна регистрации не указана — `RU`. КПП не по шаблону отдаётся как `null`.
+          anyOf:
+            - { $ref: "#/components/schemas/TaxIdentity" }
+            - { type: "null" }
+        ogrn: { type: [string, "null"], pattern: "^([0-9]{13}|[0-9]{15})$", description: Не по шаблону — `null`. }
         legal_address: { type: [string, "null"] }
         bank_accounts:
           type: array
+          description: |
+            Открытые счета с БИК и номером счёта по шаблону; прочие (IBAN, иностранный банк, закрытые) не выводятся.
+            На релизе 1С без банковских счетов контрагентов в нужном виде — пустой массив.
           items: { $ref: "#/components/schemas/BankAccount" }
-        archived: { type: boolean, description: Помечен на удаление. }
+        archived:
+          type: boolean
+          description: Помечен на удаление (только в `GET /counterparties/{id}`; выгрузка и поиск помеченных не отдают).
 
     CounterpartyPage:
       type: object
@@ -849,9 +995,28 @@ components:
       required: [name, legal_form, tax_identity]
       properties:
         name: { type: string, minLength: 1, maxLength: 100 }
-        full_name: { type: string, maxLength: 1000 }
+        full_name:
+          type: string
+          maxLength: 1000
+          description: |
+            Ограничение 0.5.0: 1С хранит полное наименование до 250 символов, наименование банка счёта — до 100,
+            представление адреса — до 500 (полный текст адреса сохраняется в контактной информации); длиннее —
+            сохраняется усечённым без ошибки.
         legal_form: { $ref: "#/components/schemas/LegalForm" }
-        tax_identity: { $ref: "#/components/schemas/TaxIdentity" }
+        tax_identity:
+          description: |
+            С 0.4.0 на запись — только идентификация, которую находит поиск: `tax_id` непустой, без пробелов по
+            краям; для `RU` — 10 или 12 цифр, `kpp` — только у ИНН из 10 цифр.
+          allOf:
+            - $ref: "#/components/schemas/TaxIdentity"
+            - type: object
+              properties:
+                tax_id: { type: string, minLength: 1, maxLength: 64, pattern: "^\\S(.*\\S)?$" }
+              if:
+                properties: { country: { const: RU } }
+              then:
+                properties:
+                  tax_id: { pattern: "^([0-9]{10}|[0-9]{12})$" }
         ogrn: { type: string, pattern: "^([0-9]{13}|[0-9]{15})$" }
         legal_address:
           type: string
@@ -904,7 +1069,11 @@ components:
         unit: { $ref: "#/components/schemas/Unit" }
         vat_rate:
           type: [string, "null"]
-          description: Ставка НДС по умолчанию — `22`, `20`, `10`, `7`, `5`, `0` (проценты строкой) или `none` (без НДС).
+          description: |
+            Ставка НДС товара на момент запроса — `22`, `20`, `10`, `7`, `5`, `0` (проценты строкой) или `none`
+            (без НДС). Как в УТ без организации: ставка товара для России, иначе ставка товара без страны,
+            иначе основная ставка России; `null` — ставки нет, она вне этого списка или релиз 1С не хранит
+            ставки НДС товаров в нужном виде.
           examples: ["20"]
         group_id: { type: [string, "null"], format: uuid, description: UUID родительской группы номенклатуры. }
         archived: { type: boolean, description: Помечен на удаление. }
@@ -969,9 +1138,23 @@ components:
         product_id: { type: string, format: uuid }
         quantity: { type: number, exclusiveMinimum: 0 }
         unit_price:
-          description: Цена за единицу хранения, с НДС или без — по соглашению (виду цен) заказа.
-          allOf: [{ $ref: "#/components/schemas/Money" }]
-        discount_percent: { type: number, minimum: 0, maximum: 100, default: 0 }
+          description: |
+            Цена за единицу хранения, с НДС или без — по соглашению (виду цен) заказа; без соглашения — по
+            настройке 1С «цена включает НДС» нового заказа. С 0.4.0: неотрицательная, `currency` — как у заказа,
+            иначе `400 invalid_request`.
+          allOf:
+            - $ref: "#/components/schemas/Money"
+            - type: object
+              properties:
+                amount: { type: string, pattern: "^[0-9]+$" }
+        discount_percent:
+          type: number
+          minimum: 0
+          maximum: 100
+          default: 0
+          description: |
+            Ограничение 0.5.0: 1С хранит процент с двумя знаками — больше двух знаков округляется (ответ 201
+            возвращает округлённый процент, суммы строки считаются от него).
 
     OrderCreate:
       type: object
@@ -982,7 +1165,9 @@ components:
         agreement_id:
           type: string
           format: uuid
-          description: Соглашение с клиентом; без поля — действующее соглашение партнёра.
+          description: |
+            Соглашение с клиентом; без поля — соглашение по умолчанию (см. описание `createOrder`). Соглашения с
+            клиентами в 1С выключены — заказ без соглашения, а переданное поле — `422 invalid_request`.
         warehouse_id: { type: string, format: uuid, description: Без поля — склад из соглашения или настроек 1С. }
         currency: { type: string, minLength: 3, maxLength: 3 }
         desired_shipment_date: { type: string, format: date }
@@ -999,7 +1184,7 @@ components:
       required: [line_number, product_id, quantity, unit_price, discount_percent, total, vat]
       properties:
         line_number: { type: integer, minimum: 1 }
-        product_id: { type: string, format: uuid }
+        product_id: { type: [string, "null"], format: uuid, description: "null — номенклатура строки не заполнена (заказ из интерфейса 1С; с 0.5.0)." }
         quantity: { type: number }
         unit_price: { $ref: "#/components/schemas/Money" }
         discount_percent: { type: number }
@@ -1017,8 +1202,8 @@ components:
         posted: { type: boolean, description: Проведён. }
         status: { $ref: "#/components/schemas/OrderStatus" }
         status_1c: { type: string, description: Статус документа 1С как есть (имя значения перечисления)., examples: [НеСогласован] }
-        organization_id: { type: string, format: uuid }
-        counterparty_id: { type: string, format: uuid }
+        organization_id: { type: [string, "null"], format: uuid, description: "null — не заполнена в заказе из интерфейса 1С (с 0.5.0); у заказов API заполнена всегда." }
+        counterparty_id: { type: [string, "null"], format: uuid, description: "null — как organization_id (с 0.5.0)." }
         partner_id: { type: string, format: uuid }
         agreement_id: { type: [string, "null"], format: uuid }
         warehouse_id: { type: [string, "null"], format: uuid }
@@ -1055,8 +1240,10 @@ components:
           properties:
             infobase_id:
               type: string
-              description: Идентификатор базы (стабильный, задаётся при установке расширения).
-            extension_version: { type: string, examples: ["0.3.0"] }
+              description: |
+                Идентификатор базы (`infobase_id` в `/system/info`): задаётся при первом включении API; меняется,
+                если администратор 1С признал базу копией.
+            extension_version: { type: string, examples: ["0.5.0+ut-ka-erp"] }
         data: { type: object }
 
     EventProductUpdated:
@@ -1117,6 +1304,59 @@ components:
                     - { type: "null" }
                 total: { $ref: "#/components/schemas/Money" }
 
+    SystemInfo:
+      type: object
+      description: |
+        Сведения о базе (с 0.2.0). Та же схема, что у служебного сервиса расширения, без блоков только для портала;
+        `infobase_id` и `infobase_state` здесь обязательны.
+      required: [configuration, platform, profile, extension_version, status, capabilities, apis, infobase_id, infobase_state]
+      properties:
+        configuration:
+          type: object
+          required: [name, synonym, release]
+          properties:
+            name: { type: string, description: Имя конфигурации 1С., examples: ["УправлениеТорговлей"] }
+            synonym: { type: string }
+            release: { type: string, examples: ["11.5.27.88"] }
+        platform: { type: string, description: Версия платформы 1С., examples: ["8.3.27.2342"] }
+        profile: { type: string, description: Профиль расширения (семейство конфигураций). }
+        extension_version: { type: string }
+        status:
+          type: string
+          description: |
+            Статус совместимости релиза с профилем. «не поддерживается» — база не готова; «версия новее
+            проверенной» и «версия не проверена» — чтение работает, запись — по `capabilities[].write`.
+          enum: [проверено, версия новее проверенной, версия не проверена, не поддерживается]
+        capabilities:
+          type: array
+          description: Возможности профиля по имени.
+          items:
+            type: object
+            required: [name, available, read, write]
+            properties:
+              name: { type: string }
+              available: { type: boolean, description: Все объекты и поля возможности есть в конфигурации. }
+              read: { type: boolean, description: Чтение по возможности работает. }
+              write:
+                type: boolean
+                description: Возможность нужна записи, есть и запись не запрещена статусом и строгим режимом.
+        apis:
+          type: object
+          required: [portal, integration]
+          properties:
+            portal: { type: boolean }
+            integration: { type: boolean, description: В ответе этого API всегда true. }
+        infobase_id:
+          type: string
+          format: uuid
+          description: Идентификатор базы; совпадает с `source.infobase_id` событий.
+        infobase_state:
+          type: string
+          description: |
+            `ok` — окружение базы совпадает с зафиксированным; `moved_or_copied` — база перемещена или
+            скопирована: прочие пути отвечают 503 (`extensions.reason = infobase_moved`) до решения администратора 1С.
+          enum: [ok, moved_or_copied]
+
     Problem:
       type: object
       required: [type, title, status, code]
@@ -1145,4 +1385,5 @@ components:
           additionalProperties: true
           description: |
             Поля по коду: `missing_capabilities` (write_not_allowed), `candidates` (ambiguous_counterparty),
-            `order_id` (duplicate_external_ref), `field` (not_found, invalid_request).
+            `order_id` (duplicate_external_ref), `field` (not_found, invalid_request), `reason`
+            (upstream_unavailable: `api_disabled`, `not_configured`, `infobase_moved`; строка, перечень открытый).

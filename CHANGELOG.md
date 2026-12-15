@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+Копия контракта интеграционного API — 0.5.0 (была 0.1.0). Зависимость от SDK — `v0.4.0` (структурный
+health: уровень, причины, возможности).
+
+- `OneCPlugin.health_check` спрашивает 1С (`GET /system/info`, одна попытка) и отдаёт ядру вердикт:
+  - `ok` — релиз «проверено», база на месте;
+  - `warning` — «версия новее проверенной» или «версия не проверена»;
+  - `blocked` — «не поддерживается», статус не из контракта, база перемещена или скопирована
+    (`infobase_state = moved_or_copied`), 503 с `extensions.reason` (`api_disabled`, `not_configured`,
+    `infobase_moved`; незнакомая причина — `upstream_not_ready`).
+  Ответ без вердикта (сбой сети, 401/403, 404, 503 без причины, тело не по контракту) — исключение: ядро
+  получает `health_check_failed` и заслон пресета не ставит и не снимает. Возможности 1С — в
+  `capabilities`.
+- `OneCConnector.get_system_info()` и модель `SystemInfo`.
+- Модели по 0.5.0: `Counterparty.tax_identity`, `Order.organization_id`, `Order.counterparty_id`,
+  `OrderLine.product_id` могут быть `null`; у `PriceType` нет поля `base`.
+- `create_order`: заказ по `external_ref` есть, но `getOrder` отвечает 404 (заказ выведен из интеграции) —
+  `OneCApiError` 409 `duplicate_external_ref` с пояснением, а не безликий `not_found`.
+- Мок 1С: `GET /system/info`, состояния базы (`app.state.system`, `POST /_control` с `system_api`,
+  `system_status`, `system_infobase_state`), 503 с `extensions.reason`; `infobase_id` — UUID, версия
+  расширения — `0.5.0+ut-ka-erp`.
+
 ## [0.3.1] — 2026-12-09
 
 - Исправлено: `OneCPlugin.write` отбрасывает служебные ключи движка Фловеона (`_idempotency_key`,

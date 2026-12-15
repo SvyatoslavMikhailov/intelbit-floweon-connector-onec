@@ -29,7 +29,7 @@ Repository = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-connector-
 Documentation = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-connector-onec/tree/main/docs"
 
 [tool.uv.sources]
-intelbit-floweon-sdk = { git = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-sdk", tag = "v0.3.1" }
+intelbit-floweon-sdk = { git = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-sdk", tag = "v0.4.0" }
 
 [tool.ruff]
 line-length = 100

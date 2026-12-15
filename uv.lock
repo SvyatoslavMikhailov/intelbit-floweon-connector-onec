@@ -402,7 +402,7 @@ requires-dist = [
     { name = "fakeredis", marker = "extra == 'dev'" },
     { name = "fastapi", marker = "extra == 'dev'" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "intelbit-floweon-sdk", git = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-sdk?tag=v0.3.1" },
+    { name = "intelbit-floweon-sdk", git = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-sdk?tag=v0.4.0" },
     { name = "jsonschema", marker = "extra == 'dev'" },
     { name = "mypy", marker = "extra == 'dev'" },
     { name = "pydantic", specifier = ">=2.0" },
@@ -418,8 +418,8 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "intelbit-floweon-sdk"
-version = "0.3.1"
-source = { git = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-sdk?tag=v0.3.1#dbe7bbd888feaeed09a2d6fa12b4b24b4803b07a" }
+version = "0.4.0"
+source = { git = "https://github.com/SvyatoslavMikhailov/intelbit-floweon-sdk?tag=v0.4.0#54151f566c7a27f5543ca99dbe665ae320c0964f" }
 dependencies = [
     { name = "pydantic" },
 ]

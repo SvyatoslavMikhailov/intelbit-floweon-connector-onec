@@ -133,6 +133,89 @@ class TestIds:
         assert info.value.code == "bad_response"
         assert len(httpx_mock.get_requests()) == 1
 
+    async def test_duplicate_ref_to_order_outside_integration(
+        self, config: dict[str, Any], httpx_mock: HTTPXMock
+    ) -> None:
+        """0.5.0: заказ по ссылке есть, но ``getOrder`` — 404 (выведен из интеграции)."""
+        order_id = "ffa7d38f-f6fb-11f1-9a7e-927abee748ad"
+        httpx_mock.add_response(
+            status_code=409,
+            json={
+                "type": "https://errors.intelbit.ru/1c/duplicate_external_ref",
+                "title": "duplicate",
+                "status": 409,
+                "code": "duplicate_external_ref",
+                "extensions": {"order_id": order_id},
+            },
+        )
+        httpx_mock.add_response(
+            status_code=404,
+            json={
+                "type": "https://errors.intelbit.ru/1c/not_found",
+                "title": "not found",
+                "status": 404,
+                "code": "not_found",
+            },
+        )
+        async with OneCConnector(config) as connector:
+            with pytest.raises(OneCApiError) as info:
+                await connector.create_order(_order())
+        assert (info.value.status, info.value.code) == (409, "duplicate_external_ref")
+        assert info.value.extensions == {"order_id": order_id}
+        assert "выведен из интеграции" in info.value.detail
+        assert info.value.retryable is False
+
+
+class TestNullable050:
+    """Ответы 0.5.0 с null в полях, которые раньше были обязательны."""
+
+    def test_counterparty_without_tax_identity(self) -> None:
+        from intelbit_floweon_connector_onec.models import Counterparty
+        from tests.spec import assert_valid
+
+        body = {
+            "id": "0f000000-0000-4000-8000-000000000002",
+            "partner_id": "0d000000-0000-4000-8000-000000000001",
+            "name": "Розничный покупатель",
+            "legal_form": "individual",
+            "tax_identity": None,
+            "archived": False,
+        }
+        assert_valid("Counterparty", body)
+        assert Counterparty.model_validate(body).tax_identity is None
+
+    def test_order_from_1c_ui_with_empty_fields(self) -> None:
+        from intelbit_floweon_connector_onec.models import Order
+        from tests.spec import assert_valid
+
+        money = {"amount": "0", "currency": "RUB"}
+        body = {
+            "id": "ffa7d38f-f6fb-11f1-9a7e-927abee748ad",
+            "number": "ЧП00-000005",
+            "date": "2026-12-14T12:00:00+03:00",
+            "status": "draft",
+            "status_1c": "Не согласован",
+            "organization_id": None,
+            "counterparty_id": None,
+            "total": money,
+            "vat_total": money,
+            "lines": [
+                {
+                    "line_number": 1,
+                    "product_id": None,
+                    "quantity": 1,
+                    "unit_price": money,
+                    "discount_percent": 0,
+                    "total": money,
+                    "vat": money,
+                }
+            ],
+        }
+        assert_valid("Order", body)
+        order = Order.model_validate(body)
+        assert (order.organization_id, order.counterparty_id) == (None, None)
+        assert order.lines[0].product_id is None
+
 
 class TestPages:
     async def test_cursor_cycle_detected(

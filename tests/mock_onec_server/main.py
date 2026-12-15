@@ -17,8 +17,8 @@
     uvicorn.run(app, host="127.0.0.1", port=8091)
 
 - ``jwks_url`` — JWKS берётся HTTP GET с адреса среды Фловеона (лениво, кэш; неизвестный
-  ``kid`` — перечитать, не чаще раза в 5 с). Адрес недоступен или ключей нет — ``401``: так
-  проверяется вся цепочка доверия, а не словарь ключей теста.
+  ``kid`` — перечитать, не чаще раза в 5 с после успешного чтения). Адрес недоступен или ключей
+  нет — ``401``: так проверяется вся цепочка доверия, а не словарь ключей теста.
 - ``extended=True`` — данные пресета (четыре склада, четыре товара, отрицательный остаток,
   архивный товар) и служебные эндпоинты без JWT: ``GET /_state``, ``POST /_control``,
   ``POST /_emit`` (подписанное событие в приёмник Фловеона).
@@ -58,8 +58,8 @@ WAREHOUSES_EXT = {
 }
 W1, W2, W3, W4 = WAREHOUSES_EXT
 P1, P2, P3, P4 = (f"0e000000-0000-4000-8000-00000000000{i}" for i in range(1, 5))
-INFOBASE_ID = "mock-ut11"
-EXTENSION_VERSION = "0.1.0"
+INFOBASE_ID = "1b000000-0000-4000-8000-000000000001"
+EXTENSION_VERSION = "0.5.0+ut-ka-erp"
 JWKS_REFRESH_SEC = 5.0
 
 # Человекочитаемый статус заказа 1С (status_1c) по статусу контракта.
@@ -152,12 +152,14 @@ class _RemoteJwks:
 
     async def get(self, kid: str) -> jwt.PyJWK | None:
         if kid not in self._keys and time.monotonic() - self._fetched_at >= JWKS_REFRESH_SEC:
-            self._fetched_at = time.monotonic()
             try:
                 async with httpx.AsyncClient(timeout=5) as client:
                     response = await client.get(self._url)
                 if response.status_code == 200:
                     self._keys = {k["kid"]: jwt.PyJWK(k) for k in response.json().get("keys", [])}
+                    # Окно перечитывания — только после успешного чтения: неудача (ядро ещё не
+                    # отдаёт JWKS, например проверка здоровья при старте) не держит ключи пустыми.
+                    self._fetched_at = time.monotonic()
                 else:
                     self._keys = {}
             except (httpx.HTTPError, ValueError, KeyError, jwt.PyJWTError):
@@ -259,6 +261,9 @@ def create_app(
     idempotency: dict[str, tuple[bytes, int, dict[str, Any]]] = {}
     app.state.requests = []  # (method, path, headers) — для проверок в тестах
     app.state.fail_next = []  # [(status, retry_after)] — сбои перед обработкой
+    # Состояние базы для /system/info и 503 с extensions.reason (меняется тестом или /_control):
+    # api — ok | api_disabled | not_configured; status — статус совместимости; infobase_state.
+    app.state.system = {"api": "ok", "status": "проверено", "infobase_state": "ok"}
 
     @app.middleware("http")
     async def guard(request: Request, call_next: Any) -> Response:
@@ -271,6 +276,15 @@ def create_app(
             status, retry_after = app.state.fail_next.pop(0)
             headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
             return _problem(status, "upstream_unavailable", "Сбой мока", headers)
+        if app.state.system["api"] != "ok":
+            # Выключенный или не настроенный API — до чтения тела и проверки токена.
+            return _problem(
+                503,
+                "upstream_unavailable",
+                "Интеграционный API недоступен",
+                {"Retry-After": "300"},
+                reason=app.state.system["api"],
+            )
         auth = request.headers.get("authorization", "")
         if not auth.startswith("Bearer "):
             return _problem(401, "unauthenticated", "Нет токена")
@@ -293,6 +307,14 @@ def create_app(
             return _problem(401, "unauthenticated", "Токен не принят")
         if "integration.sync" not in str(claims.get("scope", "")).split():
             return _problem(403, "forbidden", "Нет скопа integration.sync")
+        if app.state.system["infobase_state"] != "ok" and request.url.path != "/system/info":
+            return _problem(
+                503,
+                "upstream_unavailable",
+                "База перемещена или скопирована",
+                {"Retry-After": "300"},
+                reason="infobase_moved",
+            )
         response: Response = await call_next(request)
         return response
 
@@ -327,6 +349,30 @@ def create_app(
         end = start + limit
         return {"items": items[start:end], "next_cursor": str(end) if end < len(items) else None}
 
+    @app.get("/system/info")
+    async def system_info() -> JSONResponse:
+        caps = ["ЗаписьЗаказа", "ЗаказИнтеграции", "СозданиеКонтрагента", "ПрайсЛисты"]
+        return _ok(
+            "SystemInfo",
+            {
+                "configuration": {
+                    "name": "УправлениеТорговлей",
+                    "synonym": "Управление торговлей, редакция 11",
+                    "release": "11.5.27.88",
+                },
+                "platform": "8.3.27.2342",
+                "profile": "ut-ka-erp",
+                "extension_version": EXTENSION_VERSION,
+                "status": app.state.system["status"],
+                "capabilities": [
+                    {"name": name, "available": True, "read": True, "write": True} for name in caps
+                ],
+                "apis": {"portal": False, "integration": True},
+                "infobase_id": INFOBASE_ID,
+                "infobase_state": app.state.system["infobase_state"],
+            },
+        )
+
     @app.get("/organizations")
     async def organizations() -> JSONResponse:
         org = {
@@ -347,7 +393,6 @@ def create_app(
             "name": "Оптовая",
             "currency": "RUB",
             "vat_included": True,
-            "base": True,
         }
         return _ok("PriceType[]", {"items": [item]})
 
@@ -568,7 +613,8 @@ def _service_endpoints(
 
     @app.post("/_control")
     async def control_(request: Request) -> JSONResponse:
-        """Управление: ``fail_next``, ``order_total_delta``, ``reset_requests``, ``stock``
+        """Управление: ``fail_next``, ``order_total_delta``, ``reset_requests``, ``system_api``,
+        ``system_status``, ``system_infobase_state`` (состояние базы), ``stock``
         (upsert строк остатка ``{product_id, warehouse_id, on_hand, reserved, available}``)."""
         body = await request.json()
         if "fail_next" in body:
@@ -584,6 +630,9 @@ def _service_endpoints(
             )
             key = (new["product_id"], new["warehouse_id"])
             stock[:] = [r for r in stock if (r["product_id"], r["warehouse_id"]) != key] + [new]
+        for key in ("api", "status", "infobase_state"):
+            if f"system_{key}" in body:
+                app.state.system[key] = str(body[f"system_{key}"])
         if body.get("reset_requests"):
             app.state.requests = []
         return JSONResponse({"ok": True})
