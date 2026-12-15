@@ -27,7 +27,7 @@ from intelbit_floweon_connector_onec.exceptions import (
     config_flag,
 )
 
-_USER_AGENT = "intelbit-floweon-connector-onec/0.3.0"
+_USER_AGENT = "intelbit-floweon-connector-onec/0.4.0"
 _MAX_ATTEMPTS = 5
 _BACKOFF_MAX_SEC = 8.0
 
