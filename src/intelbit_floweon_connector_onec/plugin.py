@@ -32,6 +32,7 @@ from intelbit_floweon_connector_onec.models import (
     ExternalRef,
     IntegrationEvent,
     OrderCreate,
+    PricesBulkUpdated,
     PriceUpdated,
     ProductUpdated,
     StockUpdated,
@@ -341,6 +342,8 @@ def _entity_id(event: IntegrationEvent) -> str:
         return event.data.id
     if isinstance(event, PriceUpdated):
         return f"{event.data.product_id}:{event.data.price_type_id}"
+    if isinstance(event, PricesBulkUpdated):
+        return event.data.price_type_id
     if isinstance(event, StockUpdated):
         return f"{event.data.product_id}:{event.data.warehouse_id}"
     return event.data.order_id

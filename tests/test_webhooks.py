@@ -16,6 +16,7 @@ from spec import assert_valid
 from intelbit_floweon_connector_onec import ConfigurationError
 from intelbit_floweon_connector_onec.models import (
     OrderStatusChanged,
+    PricesBulkUpdated,
     PriceUpdated,
     ProductUpdated,
     StockUpdated,
@@ -30,6 +31,7 @@ EVENTS = Path(__file__).parent / "fixtures" / "events"
 SCHEMAS = {
     "product.updated": "EventProductUpdated",
     "price.updated": "EventPriceUpdated",
+    "prices.bulk_updated": "EventPricesBulkUpdated",
     "stock.updated": "EventStockUpdated",
     "order.status_changed": "EventOrderStatusChanged",
 }
@@ -125,6 +127,7 @@ class TestParseEvent:
             ("product_updated", ProductUpdated),
             ("price_updated", PriceUpdated),
             ("price_removed", PriceUpdated),
+            ("prices_bulk_updated", PricesBulkUpdated),
             ("stock_updated", StockUpdated),
             ("order_status_changed", OrderStatusChanged),
         ],
@@ -142,6 +145,14 @@ class TestParseEvent:
         event = _make_receiver().parse_event(headers, body)
         assert isinstance(event, PriceUpdated)
         assert event.data.price is None
+
+    def test_bulk_effective_at_required(self) -> None:
+        """``effective_at`` обязателен ключом (null — уже действует): без него — не по контракту."""
+        body, headers = _event("prices_bulk_updated")
+        data = json.loads(body)
+        del data["data"]["effective_at"]
+        with pytest.raises(WebhookPayloadError, match="не по контракту"):
+            _make_receiver().parse_event(headers, json.dumps(data).encode())
 
     def test_header_id_mismatch(self) -> None:
         body, headers = _event("stock_updated")

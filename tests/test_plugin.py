@@ -56,6 +56,7 @@ class TestSubscribe:
         ("name", "entity", "entity_id"),
         [
             ("product_updated", "product", "11111111-1111-4111-8111-111111111111"),
+            ("prices_bulk_updated", "prices", "33333333-3333-4333-8333-333333333331"),
             ("stock_updated", "stock", None),
             ("order_status_changed", "order", None),
         ],

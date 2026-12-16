@@ -15,7 +15,8 @@
 - **Запись.** `find_or_create_counterparty` (поток K) и `create_order` (поток Z). Ключ идемпотентности — один на
   логическую операцию; по умолчанию производный (UUID v5 от `external_ref` или налоговой идентификации), поэтому
   повтор шага после сбоя не создаёт второй документ.
-- **События 1С.** `product.updated`, `price.updated`, `stock.updated`, `order.status_changed`: подпись HMAC-SHA256,
+- **События 1С.** `product.updated`, `price.updated`, `prices.bulk_updated` (массовая переоценка вида цен —
+  перечитать `/prices` вида целиком), `stock.updated`, `order.status_changed`: подпись HMAC-SHA256,
   окно 300 с, разбор конверта, dedup по `event_id` тела (`claim` / `release`).
 - **Ошибки.** `OneCApiError` с кодом Problem из контракта, `extensions` и `retry_after`. Повторы — только сбой
   транспорта, 408, 429, 5xx; длинный `Retry-After` (API выключен в 1С) возвращается вызывающему.

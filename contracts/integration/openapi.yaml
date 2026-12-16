@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: intelbit_1C — интеграционный API
-  version: "0.5.0"
+  version: "0.6.0"
   summary: Контракт между расширением intelbit_1C и шиной Интелбит.Фловеон (коннектор intelbit-floweon-connector-onec).
   description: |
     Интеграционный API общего расширения 1С линейки. Потребитель — коннектор
@@ -30,7 +30,8 @@ info:
       отвечает 200 с `infobase_state = moved_or_copied`. Администратор 1С решает: перенос (идентификатор
       сохраняется) или копия (новый идентификатор, адрес и секрет приёмника событий очищаются).
     - **Аутентификация.** `Authorization: Bearer <JWT>`, RS256, `typ=at+jwt`, `kid` обязателен, `scope` —
-      строка со скопом `integration.sync`. Без скопа — `403 forbidden`. Basic-аутентификации нет.
+      строка со скопом `integration.sync`. Без скопа (claim нет или `null`) — `403 forbidden`; `scope` не строкой
+      (массив, число, объект) — `401 unauthenticated`. Basic-аутентификации нет.
       Токен выпускает и подписывает сам Фловеон: свой ключ, JWKS — на адресе Фловеона.
       1С проверяет токен по отдельным настройкам доверия интеграционного API (issuer, audience, адрес JWKS),
       независимой от портальной. Сервер авторизации у клиента не нужен.
@@ -43,8 +44,11 @@ info:
       конфигурации или строгий режим на непроверенном релизе — `422 write_not_allowed` с именами недостающих
       возможностей в `extensions.missing_capabilities`. Чтение работает на любом поддерживаемом релизе.
     - **Ответы.** `application/json; charset=utf-8`, `X-Request-Id`, `traceparent`; `ETag W/"…"` на `200 GET`,
-      `If-None-Match` → `304`. Ошибки — `application/problem+json` (RFC 7807, схема `Problem`); текст исключений
-      1С в `detail` не попадает, только в журнал регистрации. `type` — адрес вида
+      `If-None-Match` → `304`. С 0.6.0 `X-Request-Id`, `X-Trace-Id` и `traceparent` — в каждом ответе, в том
+      числе в `304` и в отказах допуска (`401`, `403`, `503` до проверки токена); `X-Trace-Id` — trace-id
+      входящего `traceparent` (W3C Trace Context), без него или с неверным по формату — новый. Ошибки —
+      `application/problem+json` (RFC 7807, схема
+      `Problem`); текст исключений 1С в `detail` не попадает, только в журнал регистрации. `type` — адрес вида
       `https://errors.intelbit.ru/1c/<code>`, непрозрачный: ветвиться по `code`.
     - **Идентификаторы** — UUID ссылок 1С (`УникальныйИдентификатор()`). Деньги — `Money` (минорные единицы
       строкой, ISO 4217). Количества — JSON-число, может быть дробным.
@@ -81,11 +85,11 @@ info:
     - Объект ключа удалён из базы до отправки (товар, заказ) — событие не отправляется: в журнале событий оно
       получает статус ошибки с причиной; пометка удаления — обычное событие (`archived: true` у товара,
       статус `cancelled` у заказа).
-    - Ограничения 0.5.0. Цены и ставки НДС с будущим периодом, записанные до включения API (или до решения
-      «копия»), события на момент вступления не дают — после включения перечитать `/prices` к дате вступления.
-      `price.updated` ставится на каждую пару «товар — вид цены» без порога: массовая переоценка даёт столько же
-      событий, и очередь разбирается по 100 за проход (смена статуса заказа может прийти с задержкой). Журнал
-      событий в 1С чистится не быстрее 1000 записей в сутки.
+    - С 0.6.0: цены и ставки НДС с будущим периодом, записанные до включения API, получают события на момент
+      вступления при включении API; после решения «копия» такие события ставятся заново. Массовая переоценка —
+      больше 100 пар «товар — вид цены» одного вида цен в одной записи на один момент — даёт вместо `price.updated`
+      по парам одно событие `prices.bulk_updated` (перечитать `/prices` этого вида). Журнал событий в 1С чистится
+      пачками до конца выборки (не дольше 30 с за запуск задания отправки, остаток — следующим запуском).
   contact:
     name: Команда Интелбит
     url: https://intelbit.ru
@@ -232,7 +236,9 @@ paths:
         С `country` и `tax_id` (и `kpp`, если есть) — поиск: все контрагенты с этой идентификацией (без пометки
         удаления), обычно ноль или один. Больше одного — дубли в 1С, решает потребитель (пресет ставит задачу).
         Поиск учитывает страну: для `RU` сравнивается ИНН, для других стран — налоговый номер (пустой налоговый
-        номер — ИНН); пустая страна в 1С — `RU` (в портальном API страна пока не учитывается).
+        номер — ИНН); пустая страна в 1С — `RU` (в портальном API страна пока не учитывается). С 0.6.0
+        налоговый номер с буквами сравнивается без учёта регистра (`by123abc` находит `BY123ABC`); в выдаче —
+        как в 1С.
         КПП сравнивается, только когда он есть и в запросе, и у контрагента в 1С: точное совпадение КПП —
         в приоритете; нет точного — контрагенты этого ИНН с пустым КПП (КПП не по шаблону считается пустым);
         КПП в 1С другой — не найден. Для ИНН из 12 цифр (ИП, физлицо) КПП не учитывается.
@@ -287,7 +293,9 @@ paths:
           (`tax_id` пуст, с пробелами по краям; для `RU` — не 10 или 12 цифр; `kpp` не у ИНН юрлица);
           `legal_form` не соответствует ИНН (10 цифр — `legal_entity`, 12 — `individual_entrepreneur` или
           `individual`, страна не `RU` — `foreign`); `tax_id` длиннее налогового номера 1С (страна не `RU`,
-          в УТ 11.5 — 50 символов); страны или валюты счёта нет в 1С;
+          в УТ 11.5 — 50 символов); страны или валюты счёта нет в 1С; с 0.6.0 — строка длиннее реквизита 1С
+          (длина — из метаданных 1С, не из `maxLength` схемы; в УТ 11.5: `full_name` — 250, `legal_address`,
+          `actual_address` — 500, `email` — 100, `bank_accounts[i].bank_name` — 100, если БИК не найден в классификаторе банков): 1С не усекает молча;
         - `404 not_found` — `partner_id` передан, но такого партнёра нет;
         - `422 invalid_request` (`extensions.field`): партнёр `partner_id` помечен на удаление или не отмечен
           как клиент; в 1С партнёры используются как контрагенты, а у партнёра `partner_id` уже есть контрагент;
@@ -529,7 +537,10 @@ paths:
           индивидуальное другого партнёра; организация или валюта заказа не совпадают с заполненными в
           соглашении; ручные скидки в 1С выключены, а `discount_percent` больше 0.
         - Отказ `400 invalid_request` (`extensions.field = lines[i].quantity`): количество не помещается в
-          количество 1С без округления (в УТ 11.5 — не больше 3 знаков после запятой и 12 до).
+          количество 1С без округления (в УТ 11.5 — не больше 3 знаков после запятой и 12 до). С 0.6.0 так же,
+          по разрядности реквизитов 1С, без усечения и округления: `lines[i].unit_price.amount` — цена (в УТ 11.5 —
+          не больше 15 цифр в копейках), `lines[i].discount_percent` — знаки после запятой (два), `lines[i]` —
+          `quantity` × цена не помещается в сумму строки, `lines` — сумма строк не помещается в сумму документа.
         - Условия заказа (договор, склад, график оплаты, налогообложение) — из соглашения заказа; ставка НДС
           строки — на желаемую дату отгрузки, если она не раньше даты заказа.
         - Цены строк — из тела (`unit_price`), скидка — ручная в процентах. НДС, итоги строк и документа
@@ -656,6 +667,33 @@ webhooks:
         content:
           application/json:
             schema: { $ref: "#/components/schemas/EventPriceUpdated" }
+      responses:
+        "202": { $ref: "#/components/responses/EventAccepted" }
+        "400": { $ref: "#/components/responses/EventRejected" }
+        "401": { $ref: "#/components/responses/EventRejected" }
+  prices.bulk_updated:
+    post:
+      operationId: onPricesBulkUpdated
+      tags: [Catalog]
+      summary: Массовая переоценка вида цен (с 0.6.0)
+      description: |
+        С 0.6.0. Одна запись цен 1С (документ установки цен, обработка, отмена проведения) изменила больше 100 пар
+        «товар — вид цены» одного вида цен на один момент — вместо `price.updated` по каждой паре этого вида приходит
+        одно событие: перечитать `/prices` с `price_type_id` вида. Выдача `/prices` вида — полный срез: цены вида
+        заменить целиком; товара нет в выдаче — цены этого вида у него нет. Так приходят и снятые цены (в
+        `price.updated` это `price = null`). Ключ склейки — `price_type_id` и `effective_at`: событие на момент
+        вступления не склеивается с немедленным. `effective_at` — момент вступления (UTC) для цен с будущим
+        периодом: событие приходит в этот момент; `null` — изменение, в том числе снятие, уже действует. Пары
+        других видов той же записи, не превысившие порог, дают обычные `price.updated`.
+      parameters:
+        - $ref: "#/components/parameters/XSignature"
+        - $ref: "#/components/parameters/XEventId"
+        - $ref: "#/components/parameters/XEventType"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventPricesBulkUpdated" }
       responses:
         "202": { $ref: "#/components/responses/EventAccepted" }
         "400": { $ref: "#/components/responses/EventRejected" }
@@ -999,9 +1037,8 @@ components:
           type: string
           maxLength: 1000
           description: |
-            Ограничение 0.5.0: 1С хранит полное наименование до 250 символов, наименование банка счёта — до 100,
-            представление адреса — до 500 (полный текст адреса сохраняется в контактной информации); длиннее —
-            сохраняется усечённым без ошибки.
+            С 0.6.0 длиннее реквизита 1С (в УТ 11.5 — 250 символов) — `400 invalid_request`, `extensions.field =
+            full_name`; так же адреса (500), email (100) и `bank_name` счёта (100, только при БИК вне классификатора). До 0.6.0 усекалось молча.
         legal_form: { $ref: "#/components/schemas/LegalForm" }
         tax_identity:
           description: |
@@ -1153,8 +1190,8 @@ components:
           maximum: 100
           default: 0
           description: |
-            Ограничение 0.5.0: 1С хранит процент с двумя знаками — больше двух знаков округляется (ответ 201
-            возвращает округлённый процент, суммы строки считаются от него).
+            С 0.6.0 больше знаков после запятой, чем хранит 1С (в УТ 11.5 — два), — `400 invalid_request`,
+            `extensions.field = lines[i].discount_percent`. До 0.6.0 округлялось молча.
 
     OrderCreate:
       type: object
@@ -1230,7 +1267,7 @@ components:
         event_id: { type: string, format: uuid }
         event_type:
           type: string
-          enum: [product.updated, price.updated, stock.updated, order.status_changed]
+          enum: [product.updated, price.updated, prices.bulk_updated, stock.updated, order.status_changed]
         occurred_at: { type: string, format: date-time }
         committed_at: { type: string, format: date-time }
         source:
@@ -1243,7 +1280,7 @@ components:
               description: |
                 Идентификатор базы (`infobase_id` в `/system/info`): задаётся при первом включении API; меняется,
                 если администратор 1С признал базу копией.
-            extension_version: { type: string, examples: ["0.5.0+ut-ka-erp"] }
+            extension_version: { type: string, examples: ["0.6.0+ut-ka-erp"] }
         data: { type: object }
 
     EventProductUpdated:
@@ -1270,6 +1307,20 @@ components:
                   oneOf:
                     - { $ref: "#/components/schemas/Money" }
                     - { type: "null" }
+                effective_at: { type: [string, "null"], format: date-time }
+
+    EventPricesBulkUpdated:
+      allOf:
+        - $ref: "#/components/schemas/IntegrationEvent"
+        - type: object
+          properties:
+            event_type: { const: prices.bulk_updated }
+            data:
+              type: object
+              required: [price_type_id, effective_at]
+              additionalProperties: false
+              properties:
+                price_type_id: { type: string, format: uuid }
                 effective_at: { type: [string, "null"], format: date-time }
 
     EventStockUpdated:

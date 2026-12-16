@@ -1,0 +1,14 @@
+{
+  "event_id": "aaaaaaaa-0000-4000-8000-000000000006",
+  "event_type": "prices.bulk_updated",
+  "occurred_at": "2026-12-16T09:00:00+03:00",
+  "committed_at": "2026-12-16T09:00:01+03:00",
+  "source": {
+    "infobase_id": "3f1d2c4b-0000-4000-8000-000000000001",
+    "extension_version": "0.6.0+ut-ka-erp"
+  },
+  "data": {
+    "price_type_id": "33333333-3333-4333-8333-333333333331",
+    "effective_at": null
+  }
+}

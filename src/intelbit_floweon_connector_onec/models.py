@@ -303,6 +303,14 @@ class PriceChange(_Response):
     effective_at: str | None = None
 
 
+class BulkPriceChange(_Response):
+    """Массовая переоценка вида цен (0.6.0): перечитать ``/prices`` вида — полный срез."""
+
+    price_type_id: Uuid
+    # Ключ обязателен, значение может быть null: изменение уже действует.
+    effective_at: str | None
+
+
 class OrderStatusChange(_Response):
     order_id: Uuid
     number: str
@@ -330,6 +338,11 @@ class PriceUpdated(_Event):
     data: PriceChange
 
 
+class PricesBulkUpdated(_Event):
+    event_type: Literal["prices.bulk_updated"]
+    data: BulkPriceChange
+
+
 class StockUpdated(_Event):
     event_type: Literal["stock.updated"]
     data: StockRow
@@ -341,7 +354,7 @@ class OrderStatusChanged(_Event):
 
 
 IntegrationEvent = Annotated[
-    ProductUpdated | PriceUpdated | StockUpdated | OrderStatusChanged,
+    ProductUpdated | PriceUpdated | PricesBulkUpdated | StockUpdated | OrderStatusChanged,
     Field(discriminator="event_type"),
 ]
 
