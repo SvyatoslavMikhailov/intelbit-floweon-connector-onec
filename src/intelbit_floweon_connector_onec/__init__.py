@@ -17,7 +17,7 @@ from intelbit_floweon_connector_onec.models import (
 )
 from intelbit_floweon_connector_onec.webhooks import WebhookPayloadError, WebhookSignatureError
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "ConfigurationError",
