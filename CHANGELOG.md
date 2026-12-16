@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-16 — контракт интеграционного API 0.6.0 и событие prices.bulk_updated
+
 Копия контракта интеграционного API — 0.6.0 (была 0.5.0).
 
 - Событие `prices.bulk_updated` (модель `PricesBulkUpdated`, данные `BulkPriceChange`): массовая переоценка
