@@ -14,7 +14,11 @@ from mock_onec_server.main import ORG, P1, P2, P3, W1, W2, W3, W4, create_app
 from pytest_httpx import HTTPXMock
 
 from intelbit_floweon_connector_onec import OneCApiError, OneCConnector
-from intelbit_floweon_connector_onec.models import OrderStatusChanged, StockUpdated
+from intelbit_floweon_connector_onec.models import (
+    OrderStatusChanged,
+    PricesBulkUpdated,
+    StockUpdated,
+)
 from intelbit_floweon_connector_onec.plugin import OneCPlugin
 
 pytestmark = pytest.mark.contract
@@ -153,6 +157,7 @@ async def test_emit_signed_events(config: dict[str, Any], httpx_mock: HTTPXMock)
                 "order_id": created["order"]["id"],
                 "to_status": "confirmed",
             },
+            {"event_type": "prices.bulk_updated"},
         ):
             reply = await client.post(
                 "/_emit", json={"target_url": RECEIVER, "secret": secret, **body}
@@ -170,6 +175,9 @@ async def test_emit_signed_events(config: dict[str, Any], httpx_mock: HTTPXMock)
     assert status.data.status_1c == "Согласован"
     assert status.data.external_ref is not None and status.data.external_ref.id == "55"
     assert json.loads(received[2].content)["data"]["id"] == P3
+    bulk = events[4]
+    assert isinstance(bulk, PricesBulkUpdated)
+    assert bulk.data.effective_at is None
 
 
 async def test_control_stock_upsert_and_zero_rows(

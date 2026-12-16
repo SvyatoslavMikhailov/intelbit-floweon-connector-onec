@@ -18,7 +18,13 @@ from intelbit_floweon_connector_onec.models import IntegrationEvent
 MIN_SECRET_LENGTH = 16
 
 SUPPORTED_EVENTS = frozenset(
-    ["product.updated", "price.updated", "stock.updated", "order.status_changed"]
+    [
+        "product.updated",
+        "price.updated",
+        "prices.bulk_updated",
+        "stock.updated",
+        "order.status_changed",
+    ]
 )
 
 _EVENT_ADAPTER: TypeAdapter[IntegrationEvent] = TypeAdapter(IntegrationEvent)

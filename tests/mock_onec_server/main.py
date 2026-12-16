@@ -59,7 +59,7 @@ WAREHOUSES_EXT = {
 W1, W2, W3, W4 = WAREHOUSES_EXT
 P1, P2, P3, P4 = (f"0e000000-0000-4000-8000-00000000000{i}" for i in range(1, 5))
 INFOBASE_ID = "1b000000-0000-4000-8000-000000000001"
-EXTENSION_VERSION = "0.5.0+ut-ka-erp"
+EXTENSION_VERSION = "0.6.0+ut-ka-erp"
 JWKS_REFRESH_SEC = 5.0
 
 # Человекочитаемый статус заказа 1С (status_1c) по статусу контракта.
@@ -652,6 +652,8 @@ def _service_endpoints(
                 "price": price,
                 "effective_at": datetime.now(UTC).isoformat(),
             }
+        if event_type == "prices.bulk_updated":
+            return {"price_type_id": PRICE_TYPE, "effective_at": body.get("effective_at")}
         if event_type == "stock.updated":
             return next(
                 r
@@ -689,6 +691,7 @@ def _service_endpoints(
         schema = {
             "product.updated": "EventProductUpdated",
             "price.updated": "EventPriceUpdated",
+            "prices.bulk_updated": "EventPricesBulkUpdated",
             "stock.updated": "EventStockUpdated",
             "order.status_changed": "EventOrderStatusChanged",
         }[event["event_type"]]
