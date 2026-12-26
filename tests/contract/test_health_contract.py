@@ -108,7 +108,15 @@ class _Outage(httpx.AsyncBaseTransport):
         return await self._inner.handle_async_request(request)
 
 
-@pytest.mark.parametrize("error", [httpx.ConnectTimeout(""), httpx.ConnectError("refused")])
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectTimeout(""),
+        httpx.ConnectError("refused"),
+        # Сертификат и DNS httpx отдаёт тем же ConnectError: причина видна в тексте вердикта.
+        httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"),
+    ],
+)
 async def test_unreachable_blocks_after_second_check(
     config: dict[str, Any], error: httpx.TransportError
 ) -> None:
@@ -121,6 +129,7 @@ async def test_unreachable_blocks_after_second_check(
     for _ in range(2):
         health = await plugin.health_check()
         assert (health.level, _codes(health)) == ("blocked", ["upstream_unreachable"])
+        assert str(error) in health.message
     # 1С вернулась — вердикт сразу, счёт заново.
     transport.error = None
     assert (await plugin.health_check()).level == "ok"

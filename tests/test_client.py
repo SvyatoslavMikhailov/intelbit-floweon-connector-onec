@@ -134,9 +134,21 @@ class TestRetry:
             await client.post("/orders", {"a": 1}, KEY)
         assert (info.value.code, info.value.title) == ("transport_error", "ConnectTimeout")
         assert client.sleeps == [1.0]  # type: ignore[attr-defined]
-        assert _error(info.value)["_error"]["retry_safe_write"] is True
+        error = _error(info.value)["_error"]
+        assert (error["transient"], error["retry_safe_write"]) == (True, True)
         timeouts = [r.extensions["timeout"] for r in httpx_mock.get_requests()]
         assert [(t["connect"], t["read"]) for t in timeouts] == [(5.0, 30.0)] * 2
+
+    async def test_connection_lost_after_first_attempt_keeps_key(
+        self, client: IntegrationApiClient, httpx_mock: HTTPXMock
+    ) -> None:
+        """1С упала посреди записи: первая попытка могла выполниться, дубль исключает ключ."""
+        httpx_mock.add_exception(httpx.ReadError(""))
+        for _ in range(2):
+            httpx_mock.add_exception(httpx.ConnectTimeout(""))
+        with pytest.raises(OneCApiError):
+            await client.post("/orders", {"a": 1}, KEY)
+        assert [r.headers["Idempotency-Key"] for r in httpx_mock.get_requests()] == [KEY] * 3
 
     async def test_read_timeout_is_not_safe_write(
         self, client: IntegrationApiClient, httpx_mock: HTTPXMock
