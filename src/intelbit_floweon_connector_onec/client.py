@@ -29,7 +29,7 @@ from intelbit_floweon_connector_onec.exceptions import (
     config_flag,
 )
 
-_USER_AGENT = "intelbit-floweon-connector-onec/0.5.0"
+_USER_AGENT = "intelbit-floweon-connector-onec/0.6.0"
 _MAX_ATTEMPTS = 5
 # Порт молчит: столько ожиданий соединения на вызов (отказ соединения быстрый — ``_MAX_ATTEMPTS``).
 _MAX_CONNECT_TIMEOUTS = 2
