@@ -4,6 +4,8 @@
   один на логическую операцию: его передаёт вызывающий, повторы идут с тем же ключом.
 - Повтор — только сбой транспорта, 408, 429 и 5xx. ``Retry-After`` не больше
   ``max_retry_after_sec`` выжидается, больше — ошибка с ``retry_after`` вызывающему.
+- Соединение ждём отдельно и недолго (``connect_timeout``): порт выключенной 1С может молчать, и
+  полный ``timeout`` на каждую попытку не уложился бы в предел вызова плагина у ядра (30 с).
 - Тело мутации сериализуется детерминированно: тот же ключ с другими байтами 1С отвергает (409).
 - Одно HTTP-соединение (пул ``httpx.AsyncClient``) на клиента; закрывать — ``aclose()``.
 """
@@ -29,6 +31,8 @@ from intelbit_floweon_connector_onec.exceptions import (
 
 _USER_AGENT = "intelbit-floweon-connector-onec/0.5.0"
 _MAX_ATTEMPTS = 5
+# Порт молчит: столько ожиданий соединения на вызов (отказ соединения быстрый — ``_MAX_ATTEMPTS``).
+_MAX_CONNECT_TIMEOUTS = 2
 _BACKOFF_MAX_SEC = 8.0
 
 
@@ -75,7 +79,9 @@ class IntegrationApiClient:
                 "api.base_url должен быть https:// (http — только с api.allow_insecure_http)"
             )
         self._base_url = base_url.rstrip("/")
-        self._timeout = float(config.get("timeout", 30.0))
+        self._timeout = httpx.Timeout(
+            float(config.get("timeout", 30.0)), connect=float(config.get("connect_timeout", 5.0))
+        )
         self._max_retry_after = float(config.get("max_retry_after_sec", 30))
         self._signer = signer
         self._transport = _transport
@@ -143,6 +149,7 @@ class IntegrationApiClient:
         attempts: int = _MAX_ATTEMPTS,
     ) -> tuple[int, dict[str, Any]]:
         last_error: OneCApiError | None = None
+        connect_timeouts = 0
         for attempt in range(attempts):
             if attempt:
                 delay = min(2.0 ** (attempt - 1), _BACKOFF_MAX_SEC)
@@ -164,6 +171,15 @@ class IntegrationApiClient:
                     content=content,
                     headers=headers,
                 )
+            except httpx.ConnectTimeout as exc:
+                last_error = OneCApiError(0, "transport_error", type(exc).__name__, str(exc))
+                # Соединения не было — запрос не отправлен. SDK считает повтор записи безопасным
+                # по причине ConnectError, а любой таймаут — «результат неизвестен».
+                last_error.__cause__ = httpx.ConnectError(str(exc))
+                connect_timeouts += 1
+                if connect_timeouts >= _MAX_CONNECT_TIMEOUTS:
+                    raise last_error from last_error.__cause__
+                continue
             except httpx.TransportError as exc:
                 last_error = OneCApiError(0, "transport_error", type(exc).__name__, str(exc))
                 # Причина видна SDK: ConnectError — запрос заведомо не дошёл до 1С.

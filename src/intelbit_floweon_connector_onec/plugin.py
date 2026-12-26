@@ -68,6 +68,9 @@ WRITE_ENTITIES = frozenset({"counterparty", "order"})
 
 _T = TypeVar("_T")
 
+# Проверок здоровья подряд без соединения с 1С до ``blocked``: одна — ещё не простой.
+_UNREACHABLE_CHECKS = 2
+
 # Форма типа события по контракту (``product.updated``): только такое может быть «новым типом».
 _EVENT_TYPE_RE = re.compile(r"[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*")
 
@@ -129,6 +132,7 @@ class OneCPlugin(ConnectorPlugin):
     ) -> None:
         self.config = config
         self._transport = _transport
+        self._failed_connects = 0
         # Конфиг проверяется сразу (fail-closed): плагин с неполным конфигом не стартует.
         self._connector = OneCConnector(config, _transport=_transport)
 
@@ -151,14 +155,25 @@ class OneCPlugin(ConnectorPlugin):
         Ответ без вердикта (сбой сети, 401/403, 404, 503 без ``extensions.reason``, тело не по
         контракту) — исключение: SDK отдаёт его ядру как ``health_check_failed``, и ядро не ставит
         и не снимает заслон пресета по догадке.
+
+        Нет соединения с 1С (порт молчит или отказывает) ``_UNREACHABLE_CHECKS`` проверок подряд —
+        ``blocked`` с причиной ``upstream_unreachable``: события ждут в очереди ядра и
+        обрабатываются, когда 1С вернётся, а не падают по одному с задачами людям.
         """
         try:
             info = await self._call(lambda c: c.get_system_info(retry=False))
         except OneCApiError as exc:
+            if isinstance(exc.__cause__, httpx.ConnectError):
+                self._failed_connects += 1
+                if self._failed_connects >= _UNREACHABLE_CHECKS:
+                    return _unreachable(exc)
+                raise
+            self._failed_connects = 0
             blocked = _not_ready(exc)
             if blocked is None:
                 raise
             return blocked
+        self._failed_connects = 0
         return _verdict(info)
 
     # --- read / write (ConnectorPlugin) ---------------------------------- #
@@ -208,6 +223,18 @@ _NOT_READY = {
     "not_configured": "интеграционный API не настроен (issuer, audience, адрес JWKS)",
     "infobase_moved": "база перемещена или скопирована — нужно решение администратора 1С",
 }
+
+
+def _unreachable(exc: OneCApiError) -> PluginHealth:
+    message = (
+        f"1С недоступна: нет соединения ({exc.title}{f': {exc.detail}' if exc.detail else ''})"
+    )
+    return PluginHealth(
+        healthy=False,
+        message=message,
+        level="blocked",
+        reasons=[{"code": "upstream_unreachable", "message": message}],
+    )
 
 
 def _not_ready(exc: OneCApiError) -> PluginHealth | None:
