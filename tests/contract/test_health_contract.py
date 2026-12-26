@@ -95,6 +95,47 @@ async def test_transient_503_gives_no_verdict(setup: tuple[OneCPlugin, FastAPI])
     assert [path for _, path, _ in app.state.requests] == ["/system/info"]
 
 
+class _Outage(httpx.AsyncBaseTransport):
+    """1С за выключаемым портом: ``error`` — соединения нет."""
+
+    def __init__(self, app: FastAPI) -> None:
+        self._inner = httpx.ASGITransport(app=app)
+        self.error: httpx.TransportError | None = None
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self.error is not None:
+            raise self.error
+        return await self._inner.handle_async_request(request)
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectTimeout(""), httpx.ConnectError("refused")])
+async def test_unreachable_blocks_after_second_check(
+    config: dict[str, Any], error: httpx.TransportError
+) -> None:
+    config["api"].update(base_url="http://1c.test", allow_insecure_http=True)
+    transport = _Outage(create_app(OneCConnector(config).jwks()))
+    plugin = OneCPlugin(config, _transport=transport)
+    transport.error = error
+    with pytest.raises(OneCApiError):
+        await plugin.health_check()
+    for _ in range(2):
+        health = await plugin.health_check()
+        assert (health.level, _codes(health)) == ("blocked", ["upstream_unreachable"])
+    # 1С вернулась — вердикт сразу, счёт заново.
+    transport.error = None
+    assert (await plugin.health_check()).level == "ok"
+    transport.error = error
+    with pytest.raises(OneCApiError):
+        await plugin.health_check()
+    # Ответа не дождались, но соединение было — это не недоступность.
+    transport.error = httpx.ReadTimeout("")
+    with pytest.raises(OneCApiError):
+        await plugin.health_check()
+    transport.error = error
+    with pytest.raises(OneCApiError):
+        await plugin.health_check()
+
+
 async def test_auth_failure_gives_no_verdict(config: dict[str, Any]) -> None:
     config["api"].update(base_url="http://1c.test", allow_insecure_http=True)
     stranger = dict(config, auth={**config["auth"], "issuer": "https://stranger.test"})

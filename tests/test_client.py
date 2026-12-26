@@ -14,6 +14,7 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.x509.oid import NameOID
+from floweon_sdk.entrypoint import _error
 from pytest_httpx import HTTPXMock
 
 from intelbit_floweon_connector_onec import ConfigurationError, JwtSigner, OneCApiError
@@ -122,6 +123,31 @@ class TestRetry:
         httpx_mock.add_response(json={"items": []})
         assert await client.get("/warehouses") == {"items": []}
         assert client.sleeps == [1.0]  # type: ignore[attr-defined]
+
+    async def test_silent_port_two_attempts_and_safe_write(
+        self, client: IntegrationApiClient, httpx_mock: HTTPXMock
+    ) -> None:
+        """Порт молчит: вызов укладывается в предел ядра (30 с), запись можно повторить."""
+        for _ in range(2):
+            httpx_mock.add_exception(httpx.ConnectTimeout(""))
+        with pytest.raises(OneCApiError) as info:
+            await client.post("/orders", {"a": 1}, KEY)
+        assert (info.value.code, info.value.title) == ("transport_error", "ConnectTimeout")
+        assert client.sleeps == [1.0]  # type: ignore[attr-defined]
+        assert _error(info.value)["_error"]["retry_safe_write"] is True
+        timeouts = [r.extensions["timeout"] for r in httpx_mock.get_requests()]
+        assert [(t["connect"], t["read"]) for t in timeouts] == [(5.0, 30.0)] * 2
+
+    async def test_read_timeout_is_not_safe_write(
+        self, client: IntegrationApiClient, httpx_mock: HTTPXMock
+    ) -> None:
+        """Ответа не дождались — 1С могла выполнить запись: все попытки, повтор не безопасен."""
+        for _ in range(5):
+            httpx_mock.add_exception(httpx.ReadTimeout(""))
+        with pytest.raises(OneCApiError) as info:
+            await client.post("/orders", {"a": 1}, KEY)
+        assert _error(info.value)["_error"]["retry_safe_write"] is False
+        assert len({r.headers["Idempotency-Key"] for r in httpx_mock.get_requests()}) == 1
 
     async def test_gives_up_after_five_attempts(
         self, client: IntegrationApiClient, httpx_mock: HTTPXMock
