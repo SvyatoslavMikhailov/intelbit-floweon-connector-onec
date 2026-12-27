@@ -286,9 +286,13 @@ def create_app(
                 reason=app.state.system["api"],
             )
         auth = request.headers.get("authorization", "")
-        if not auth.startswith("Bearer "):
+        if auth.startswith("Bearer "):
+            # Как платформа 1С с паролем у пользователя публикации: отказ до кода расширения.
+            basic = {"WWW-Authenticate": 'Basic realm="1C:Enterprise 8.3"'}
+            return Response(status_code=401, headers=basic)
+        scheme, _, token = auth.partition(" ")
+        if scheme.lower() != "bearer":
             return _problem(401, "unauthenticated", "Нет токена")
-        token = auth.removeprefix("Bearer ")
         try:
             header = jwt.get_unverified_header(token)
             key = await signing_key(str(header.get("kid", "")))

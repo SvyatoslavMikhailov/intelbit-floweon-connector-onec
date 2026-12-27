@@ -86,7 +86,7 @@ async def test_counterparty_and_order_write(plugin: OneCPlugin) -> None:
 
 async def test_jwks_entity_verifies_token(plugin: OneCPlugin) -> None:
     (jwks,) = await plugin.read("jwks", {})
-    token = plugin._connector._signer.get_headers()["Authorization"].removeprefix("Bearer ")
+    token = plugin._connector._signer.get_headers()["Authorization"].removeprefix("bearer ")
     claims = jwt.decode(
         token,
         jwt.PyJWK(jwks["keys"][0]),

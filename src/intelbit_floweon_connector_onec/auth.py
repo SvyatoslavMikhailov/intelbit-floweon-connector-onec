@@ -49,7 +49,9 @@ class JwtSigner:
         now = int(time.time())
         if self._token is None or now >= self._expires_at - _REFRESH_BEFORE_SEC:
             self._token, self._expires_at = self._issue(now)
-        return {"Authorization": f"Bearer {self._token}"}
+        # Строчными: ровно «Bearer» платформа 1С отклоняет сама (401 без тела, до кода
+        # расширения), если у пользователя публикации есть пароль. По RFC 9110 регистр не важен.
+        return {"Authorization": f"bearer {self._token}"}
 
     def jwks(self) -> dict[str, Any]:
         """JWKS с открытым ключом — публикует среда Фловеона по адресу из константы 1С."""

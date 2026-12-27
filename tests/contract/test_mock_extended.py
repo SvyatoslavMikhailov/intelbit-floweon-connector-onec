@@ -215,3 +215,16 @@ async def test_control_stock_upsert_and_zero_rows(
         await OneCConnector(config).on_webhook(dict(r.headers), r.content) for r in received
     ]
     assert isinstance(event, StockUpdated) and event.data.on_hand == 0
+
+
+async def test_auth_scheme_like_platform(config: dict[str, Any]) -> None:
+    """``Bearer`` отклоняет «платформа» (401 без тела), остальное доходит до расширения."""
+    connector = OneCConnector(config)
+    token = connector._signer.get_headers()["Authorization"].partition(" ")[2]
+    async with _service(create_app(connector.jwks())) as http:
+        for scheme, status in (("bearer", 200), ("BEARER", 200), ("Bearer", 401)):
+            headers = {"Authorization": f"{scheme} {token}"}
+            response = await http.get("/system/info", headers=headers)
+            assert response.status_code == status, scheme
+    assert response.content == b""
+    assert response.headers["WWW-Authenticate"].startswith("Basic")
