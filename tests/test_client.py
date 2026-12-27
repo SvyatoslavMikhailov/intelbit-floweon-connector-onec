@@ -177,7 +177,7 @@ class TestRequest:
         httpx_mock.add_response(json={"items": []})
         await client.get("/warehouses")
         request = httpx_mock.get_requests()[0]
-        assert request.headers["Authorization"].startswith("Bearer ")
+        assert request.headers["Authorization"].startswith("bearer ")
         assert "Idempotency-Key" not in request.headers
         assert request.headers["User-Agent"].startswith("intelbit-floweon-connector-onec/")
 

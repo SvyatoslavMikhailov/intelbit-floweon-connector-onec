@@ -16,10 +16,14 @@ def _auth(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def _token(signer: JwtSigner) -> str:
-    return signer.get_headers()["Authorization"].removeprefix("Bearer ")
+    return signer.get_headers()["Authorization"].removeprefix("bearer ")
 
 
 class TestToken:
+    def test_scheme_is_lowercase(self, config: dict[str, Any]) -> None:
+        # «Bearer» платформа 1С отклоняет сама, если у пользователя публикации есть пароль.
+        assert JwtSigner(_auth(config)).get_headers()["Authorization"].startswith("bearer ")
+
     def test_header_as_core_expects(self, config: dict[str, Any]) -> None:
         header = jwt.get_unverified_header(_token(JwtSigner(_auth(config))))
         assert header == {"alg": "RS256", "typ": "at+jwt", "kid": "floweon-2026-12"}
